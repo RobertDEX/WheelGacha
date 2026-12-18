@@ -1,0 +1,80 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function canRead(m) {
+      return signedIn() && (request.auth.uid == m.ownerId ||
+        request.auth.uid in m.editors || request.auth.uid in m.viewers);
+    }
+    function canEdit(m) {
+      return signedIn() && (request.auth.uid == m.ownerId || request.auth.uid in m.editors);
+    }
+    function validManifest(m) {
+      return m.keys().hasOnly(['name','ownerId','editors','viewers','revision','partCount','updatedAt']) &&
+        m.keys().hasAll(['name','ownerId','editors','viewers','revision','partCount','updatedAt']) &&
+        m.name is string && m.name.size() > 0 && m.name.size() <= 80 &&
+        m.ownerId is string && m.ownerId.size() > 0 && m.ownerId.size() <= 128 &&
+        m.editors is list && m.viewers is list &&
+        m.editors.size() + m.viewers.size() <= 50 &&
+        !(m.ownerId in m.editors) && !(m.ownerId in m.viewers) &&
+        !m.editors.hasAny(m.viewers) &&
+        m.revision is int && m.revision > 0 &&
+        m.partCount is int && m.partCount > 0 && m.partCount <= 12 &&
+        m.updatedAt == request.time;
+    }
+    match /redlineDiagnostics/{uid}/checks/{checkId} {
+      // Only a signed-in account may create, read or clean up its own temporary tests.
+      allow get, delete: if signedIn() && request.auth.uid == uid;
+      allow list, update: if false;
+      allow create: if signedIn() && request.auth.uid == uid &&
+        request.resource.data.keys().hasOnly(['nonce','checkedAt']) &&
+        request.resource.data.keys().hasAll(['nonce','checkedAt']) &&
+        request.resource.data.nonce == checkId &&
+        request.resource.data.checkedAt == request.time;
+    }
+    match /redlineCampaigns/{campaignId} {
+      // Only a known campaign ID can be read, and only by an invited account.
+      allow get: if canRead(resource.data);
+      allow list: if false;
+      allow create: if signedIn() && validManifest(request.resource.data) &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.resource.data.editors.size() == 0 &&
+        request.resource.data.viewers.size() == 0 &&
+        request.resource.data.revision == 1;
+      allow update: if validManifest(request.resource.data) &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        (
+          // Only the GM may edit membership; membership changes do not change the snapshot revision.
+          (signedIn() && request.auth.uid == resource.data.ownerId &&
+            request.resource.data.revision == resource.data.revision &&
+            request.resource.data.partCount == resource.data.partCount &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','editors','viewers','updatedAt']))
+          ||
+          // Owners and invited editors can commit a new revision, never change access roles.
+          (canEdit(resource.data) &&
+            request.resource.data.revision == resource.data.revision + 1 &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['revision','partCount','updatedAt']))
+        );
+      allow delete: if false;
+      match /parts/{partId} {
+        function manifestPath() { return /databases/$(database)/documents/redlineCampaigns/$(campaignId); }
+        function nextManifest() { return getAfter(manifestPath()).data; }
+        function newRevision() {
+          return !exists(manifestPath()) || nextManifest().revision == get(manifestPath()).data.revision + 1;
+        }
+        allow get: if canRead(get(manifestPath()).data);
+        allow list: if false;
+        allow create, update: if canEdit(nextManifest()) && newRevision() &&
+          request.resource.data.keys().hasAll(['index','revision','payload']) &&
+          request.resource.data.keys().hasOnly(['index','revision','payload']) &&
+          request.resource.data.index is int && request.resource.data.index >= 0 &&
+          request.resource.data.index < nextManifest().partCount &&
+          partId == string(request.resource.data.index) &&
+          request.resource.data.revision == nextManifest().revision &&
+          request.resource.data.payload is string && request.resource.data.payload.size() <= 700000;
+        allow delete: if canEdit(nextManifest()) && newRevision() &&
+          resource.data.index >= nextManifest().partCount;
+      }
+    }
+  }
+}

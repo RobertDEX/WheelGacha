@@ -1,0 +1,14 @@
+{
+  "firestore": {
+    "rules": "Firebase-Setup/firestore.rules",
+    "indexes": "Firebase-Setup/firestore.indexes.json"
+  },
+  "hosting": {
+    "public": "Redline-Roll-Manager",
+    "ignore": [
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "cleanUrls": false
+  }
+}
