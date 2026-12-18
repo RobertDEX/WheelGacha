@@ -1,6 +1,8 @@
 {
   "indexes": [],
   "fieldOverrides": [
-    { "collectionGroup": "parts", "fieldPath": "payload", "indexes": [] }
+    {"collectionGroup":"characters","fieldPath":"data","indexes":[]},
+    {"collectionGroup":"characters","fieldPath":"eligible","indexes":[]},
+    {"collectionGroup":"infinityWheel","fieldPath":"pendingPools","indexes":[]}
   ]
 }

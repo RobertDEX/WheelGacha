@@ -1,13 +1,10 @@
-/* REDLINE — consolidated JavaScript, 4.2 (Firebase + GitHub Pages).
-   Runtime: index.html + styles.css + app.js.
-   All sections remain isolated in their original scopes.
-   Edit Firebase project metadata in section 1. */
+/* INFINITY WHEEL — Three-file website. Firebase settings in section 1. */
 
 /* ================ 1. FIREBASE PROJECT CONFIGURATION ================ */
 /* Firebase web-app configuration supplied by the campaign owner.
    Client configuration is not an authorization mechanism; Firestore rules enforce access. */
 window.REDLINE_FIREBASE_CONFIG = Object.freeze({
-  apiKey: "AIzaSyDvWCpKatIPoLQtLtmLEXXv9jC0Eqixuqs",
+  apiKey: "AIzaSyDvWCpKatIPoLQtLtmLEXxv9jC0Eqixuqs",
   authDomain: "rolls-5e61c.firebaseapp.com",
   projectId: "rolls-5e61c",
   storageBucket: "rolls-5e61c.firebasestorage.app",
@@ -17,7 +14,11 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
 });
 ;
 
-/* ================ 2. SHARED SYNCHRONIZATION ENGINE ================ */
+// The only GM account. Create this email in Firebase Authentication first.
+window.INFINITY_GM_EMAIL = "gm@infinity-wheel.invalid";
+
+;
+/* ================ 2. SYNC SESSION ================ */
 /* Shared campaign synchronization. This module is independent of Firebase for testing. */
 (function(root,factory){
   const api=factory();
@@ -25,7 +26,6 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
   else root.RedlineCloud=api;
 })(typeof globalThis!=='undefined'?globalThis:this,function(){
   'use strict';
-  const FRAGMENT_LENGTH=200000,MAX_PARTS=12,MAX_WRITE_PARTS=6;
   const validID=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(value);
   function canonicalPayload(state){
     // Device-specific selection and animation preferences are never shared.
@@ -34,33 +34,12 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
       return Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]]));
     });
   }
-  function splitPayload(payload){
-    if(typeof payload!=='string'||!payload.length)throw Error('Empty campaign snapshot.');
-    const parts=[];
-    for(let i=0;i<payload.length;){
-      let end=Math.min(i+FRAGMENT_LENGTH,payload.length);
-      // Do not split a Unicode surrogate pair between document strings.
-      if(end<payload.length&&payload.charCodeAt(end-1)>=0xd800&&payload.charCodeAt(end-1)<=0xdbff)end--;
-      parts.push(payload.slice(i,end));i=end;
-    }
-    if(parts.length>MAX_WRITE_PARTS)throw Error('Campaign is too large to synchronize (approximately 1.2 million characters). Export a backup and reduce image/list sizes.');
-    return parts;
-  }
-  function joinPayload(parts,revision,count){
-    if(!Number.isSafeInteger(revision)||revision<1||!Number.isSafeInteger(count)||count<1||count>MAX_PARTS||parts.length!==count)throw Error('Invalid cloud campaign manifest.');
-    return parts.map((p,i)=>{
-      if(!p||p.index!==i||p.revision!==revision||typeof p.payload!=='string')throw Error('Campaign snapshot is incomplete or inconsistent.');
-      return p.payload;
-    }).join('');
-  }
   function roleFor(meta,uid){
     if(!meta||!uid)return '';
     if(meta.ownerId===uid)return 'gm';
-    if(Array.isArray(meta.editors)&&meta.editors.includes(uid))return 'editor';
-    if(Array.isArray(meta.viewers)&&meta.viewers.includes(uid))return 'viewer';
-    return '';
+    return 'player';
   }
-  const canEdit=role=>role==='gm'||role==='editor';
+  const canEdit=role=>role==='gm';
   class ConflictError extends Error{constructor(){super('Another collaborator changed this campaign. Your unsynced draft is retained.');this.code='redline/conflict';}}
   class Session{
     constructor({backend,id,uid,apply,status,readDraft,writeDraft,clearDraft}){
@@ -134,6 +113,7 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
         }
       }finally{
         this.working=false;
+        if(!this.disposed)this.status?.(this);
         if(!this.disposed&&this.phase==='synced'&&this.observedRevision>this.revision)this.refresh();
       }
     }
@@ -175,7 +155,33 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
       }catch(error){if(!this.disposed)this.report(error?.code==='permission-denied'?'revoked':'offline',error.message);}
       finally{
         this.refreshing=false;
+        if(!this.disposed)this.status?.(this);
         if(!this.disposed&&this.phase==='synced'&&this.pending===null&&this.observedRevision>this.revision)this.refresh();
+      }
+    }
+    async roll(characterId){return this.playerAction('spin',characterId);}
+    async equip(characterId,rewardId){return this.playerAction('equip',characterId,rewardId);}
+    async playerAction(method,...args){
+      if(this.disposed||this.phase!=='synced'||this.working||this.refreshing||this.pending!==null||!this.role)throw Error('Wait until the shared campaign is synchronized.');
+      this.working=true;this.report(method==='spin'?'rolling':'saving');
+      try{
+        const result=await this.backend[method](this.id,this.revision,...args);
+        if(this.disposed)throw Error('Your session changed during the operation.');
+        this.meta=result.meta;this.revision=result.meta.revision;this.base=result.payload;
+        this.apply(this.base);this.report('synced');
+        if(this.watchFailed)this.attachWatch();
+        return result.outcome;
+      }catch(error){
+        if(!this.disposed){
+          this.report('offline',error?.message||'The change could not be confirmed.');
+          // Read the latest server state before permitting any further spin.
+          this.observedRevision=Math.max(this.observedRevision,this.revision);
+        }
+        throw error;
+      }finally{
+        this.working=false;
+        if(!this.disposed)this.status?.(this);
+        if(!this.disposed&&this.phase==='synced'&&this.observedRevision>this.revision)this.refresh();
       }
     }
     async retry(){
@@ -197,136 +203,12 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
     }
     disconnect(){this.disposed=true;this.stop?.();this.cache();}
   }
-  return {MAX_PARTS,FRAGMENT_LENGTH,validID,canonicalPayload,splitPayload,joinPayload,roleFor,canEdit,ConflictError,Session};
+  return {validID,canonicalPayload,roleFor,canEdit,ConflictError,Session};
 });
 ;
 
-/* ================ 3. FIREBASE SDK BRIDGE ================ */
-/* Firebase modular web SDK. Imported only when cloud features are enabled. */
-(function(){
-  'use strict';
-  const CLOUD=window.RedlineCloud;
-  const SDK='https://www.gstatic.com/firebasejs/13.5.1/';
-  let initialization;
-  function load(){
-    if(!initialization)initialization=build().catch(error=>{initialization=null;throw error;});
-    return initialization;
-  }
-  async function build(){
-    if(!/^https?:$/.test(location.protocol))throw Error('Cloud sync needs HTTP or HTTPS. Start a local HTTP server or host the site.');
-    if(!window.REDLINE_FIREBASE_CONFIG)throw Error('Firebase configuration is missing.');
-    let F,A,D;
-    try{[F,A,D]=await Promise.all([import(SDK+'firebase-app.js'),import(SDK+'firebase-auth.js'),import(SDK+'firebase-firestore.js')]);}
-    catch(cause){const error=Error('Firebase SDK could not load. Check internet access, content blockers and browser console.');error.code='redline/sdk-load';error.cause=cause;throw error;}
-    const app=F.getApps().length?F.getApp():F.initializeApp(window.REDLINE_FIREBASE_CONFIG);
-    const auth=A.getAuth(app),db=D.getFirestore(app);
-    const root=id=>D.doc(db,'redlineCampaigns',id);
-    const part=(id,index)=>D.doc(db,'redlineCampaigns',id,'parts',String(index));
-    function checkedMeta(snapshot){
-      if(!snapshot.exists())throw Error('Campaign not found or you have not been invited.');
-      const m=snapshot.data();
-      if(!CLOUD.validID(m.ownerId)||typeof m.name!=='string'||!Array.isArray(m.editors)||!Array.isArray(m.viewers)||!Number.isSafeInteger(m.revision)||m.revision<1||!Number.isSafeInteger(m.partCount)||m.partCount<1||m.partCount>CLOUD.MAX_PARTS)throw Error('Invalid cloud campaign manifest.');
-      return m;
-    }
-    function checkID(id){if(!CLOUD.validID(id))throw Error('Enter a valid campaign or account ID.');}
-    async function read(id){
-      checkID(id);
-      // All snapshot parts are read at one transactional revision.
-      return D.runTransaction(db,async tx=>{
-        const m=checkedMeta(await tx.get(root(id)));
-        const docs=await Promise.all(Array.from({length:m.partCount},(_,i)=>tx.get(part(id,i))));
-        return {meta:m,payload:CLOUD.joinPayload(docs.map(s=>s.exists()?s.data():null),m.revision,m.partCount)};
-      });
-    }
-    async function create(name,payload){
-      if(!auth.currentUser)throw Error('Sign in before creating a campaign.');
-      const title=String(name).trim();if(!title||title.length>80)throw Error('Campaign name must be 1–80 characters.');
-      const id=D.doc(D.collection(db,'redlineCampaigns')).id;
-      const parts=CLOUD.splitPayload(payload);
-      const meta={name:title,ownerId:auth.currentUser.uid,editors:[],viewers:[],revision:1,partCount:parts.length};
-      const batch=D.writeBatch(db);
-      batch.set(root(id),{...meta,updatedAt:D.serverTimestamp()});
-      parts.forEach((value,index)=>batch.set(part(id,index),{index,revision:1,payload:value}));
-      await batch.commit();
-      return id;
-    }
-    async function write(id,expected,payload){
-      checkID(id);const parts=CLOUD.splitPayload(payload);
-      return D.runTransaction(db,async tx=>{
-        const current=checkedMeta(await tx.get(root(id)));
-        if(current.revision!==expected)throw new CLOUD.ConflictError();
-        if(!CLOUD.canEdit(CLOUD.roleFor(current,auth.currentUser?.uid))){const e=Error('Your account cannot edit this campaign.');e.code='permission-denied';throw e;}
-        const revision=expected+1;
-        const next={...current,revision,partCount:parts.length};
-        tx.update(root(id),{revision,partCount:parts.length,updatedAt:D.serverTimestamp()});
-        parts.forEach((value,index)=>tx.set(part(id,index),{index,revision,payload:value}));
-        for(let i=parts.length;i<current.partCount;i++)tx.delete(part(id,i));
-        return next;
-      });
-    }
-    async function membership(id,uid,role){
-      checkID(id);checkID(uid);
-      if(!['editor','viewer','remove'].includes(role))throw Error('Invalid campaign role.');
-      return D.runTransaction(db,async tx=>{
-        const m=checkedMeta(await tx.get(root(id)));
-        if(m.ownerId!==auth.currentUser?.uid)throw Error('Only the GM may manage access.');
-        if(uid===m.ownerId)throw Error('The GM cannot be removed or reassigned.');
-        const editors=m.editors.filter(x=>x!==uid),viewers=m.viewers.filter(x=>x!==uid);
-        if(role==='editor')editors.push(uid);
-        if(role==='viewer')viewers.push(uid);
-        if(editors.length+viewers.length>50)throw Error('This campaign supports up to 50 invited accounts.');
-        tx.update(root(id),{editors,viewers,updatedAt:D.serverTimestamp()});
-        return {...m,editors,viewers};
-      });
-    }
-    async function diagnose(campaignId=''){
-      const account=auth.currentUser;if(!account)throw Error('Sign in before running the connection test.');
-      const steps=[];let ref=null,created=false;
-      const fail=(step,error)=>{const e=Error(step+' failed: '+(error?.message||'Unknown Firebase error.'));e.code=error?.code||'redline/diagnostic';e.step=step;throw e;};
-      try{await A.getIdToken(account,true);steps.push('Authentication token refreshed');}
-      catch(error){fail('Authentication',error);}
-      try{
-        // A temporary document belongs only to this signed-in account; never touch a campaign.
-        ref=D.doc(D.collection(db,'redlineDiagnostics',account.uid,'checks'));
-        const nonce=ref.id;
-        await D.runTransaction(db,async tx=>{
-          const before=await tx.get(ref);
-          if(before.exists())throw Error('Diagnostic ID collision. Try again.');
-          tx.set(ref,{nonce,checkedAt:D.serverTimestamp()});
-        });
-        created=true;steps.push('Firestore write');
-        const readback=await D.getDocFromServer(ref);
-        if(!readback.exists()||readback.data().nonce!==nonce)throw Error('Test document could not be read back.');
-        steps.push('Firestore server read');
-      }catch(error){
-        if(created)try{await D.runTransaction(db,async tx=>{tx.delete(ref);});}catch{}
-        fail('Firestore write/read',error);
-      }
-      try{await D.runTransaction(db,async tx=>{tx.delete(ref);});steps.push('Test document removed');}
-      catch(error){fail('Test document cleanup',error);}
-      if(campaignId){
-        try{await read(campaignId);steps.push('Shared campaign read');}
-        catch(error){fail('Campaign access',error);}
-      }
-      return steps;
-    }
-    return {
-      authState:fn=>A.onAuthStateChanged(auth,fn),
-      signIn:(email,password)=>A.signInWithEmailAndPassword(auth,email,password),
-      register:(email,password)=>A.createUserWithEmailAndPassword(auth,email,password),
-      resetPassword:email=>A.sendPasswordResetEmail(auth,email),
-      signOut:()=>A.signOut(auth),
-      read,create,write,membership,diagnose,
-      watch:(id,notice,error)=>D.onSnapshot(root(id),{includeMetadataChanges:true},snap=>{
-        if(!snap.metadata.fromCache&&!snap.metadata.hasPendingWrites)notice(snap.exists()?snap.data():null);
-      },error)
-    };
-  }
-  window.RedlineFirebase={load};
-})();
 ;
-
-/* ================ 4. CHARACTER, REWARD AND SLOT ENGINE ================ */
+/* ================ 3. CHARACTER AND REWARD ENGINE ================ */
 /* Redline's data model. No browser or framework dependencies. */
 (function (root, factory) {
   'use strict';
@@ -508,7 +390,7 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
     number(delta, 'Ticket adjustment', -MAX, MAX);
     c.tickets = number(Math.max(0, c.tickets + delta), 'Tickets'); return c.tickets;
   }
-  function rollCount(c) { return c.rewards.length; }
+  function rollCount(c) { return c.rewards.filter(r=>r.granted!==true).length; }
   function slotCapacity(c) { return 1 + Math.floor(rollCount(c) / 5); }
   function equippedCount(c) { return c.rewards.filter(x => x.equipped).length; }
   function toggleEquip(c, rewardId) {
@@ -517,6 +399,13 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
     if (!r.equipped) assert(equippedCount(c) < slotCapacity(c), 'No free slots. Unequip another reward first.');
     r.equipped = !r.equipped;
     return r.equipped;
+  }
+  function grantReward(state,characterId,data) {
+    const c=getCharacter(state,characterId);
+    const poolName=clean(data.poolName,'Category',80);
+    const reward={id:newId(),entryId:newId(),name:clean(data.name,'Reward name'),source:clean(data.source,'Origin',160),notes:clean(data.notes??'','Notes',1000,true),rarity:rarity(data.rarity),poolName,at:new Date().toISOString(),equipped:false,granted:true};
+    reward.equipped=equippedCount(c)<slotCapacity(c);
+    c.rewards.push(reward);return reward;
   }
   function spin(state,{characterId=state.wheel.character,preview=false,rng=random}={}) {
     // Resolve entries and recipient from the same immutable character ID.
@@ -531,9 +420,9 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
     if(!preview){
       const oldCapacity=slotCapacity(c);
       c.tickets--;
-      result.rollNumber=c.rewards.length+1;
+      result.rollNumber=rollCount(c)+1;
       c.rewards.push({id:result.id,name:result.name,source:result.source,notes:result.notes,rarity:result.rarity,
-        poolName:result.poolName,entryId:result.entryId,at:result.at,equipped:false});
+        poolName:result.poolName,entryId:result.entryId,at:result.at,equipped:false,granted:false});
       result.slotUnlocked=slotCapacity(c)>oldCapacity;
       if(equippedCount(c)<slotCapacity(c)){c.rewards[c.rewards.length-1].equipped=true;result.equipped=true;}
     }
@@ -591,7 +480,7 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
           assert(r&&typeof r.equipped==='boolean'&&validDate(r.at),'Invalid acquired reward.');
           return {id:uniqueId(r.id),entryId:copied.mapping.get(r.entryId)??uid(r.entryId),name:clean(r.name,'Reward name'),
             source:clean(r.source,'Origin',160),notes:clean(r.notes??'','Notes',1000,true),rarity:rarity(r.rarity),
-            poolName:clean(r.poolName,'List name',80),at:r.at,equipped:r.equipped};
+            poolName:clean(r.poolName,'List name',80),at:r.at,equipped:r.equipped,granted:r.granted===true};
         }),pools:copied.pools,wheel:newWheel()};
       assert(equippedCount(c)<=slotCapacity(c),'Character has more equipped rewards than slots.');
       const w=legacy?(input.wheel?.character===c.id?input.wheel:{}):raw.wheel;
@@ -617,102 +506,198 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
   function validDate(value) { return typeof value === 'string' && !Number.isNaN(Date.parse(value)); }
   return { VERSION, MAX, ALL, RARITIES, rarity, newId, newState, clean, number, getPool, getCharacter, selectedCharacter, selectCharacter, entriesFor, activeEntries, reconcileWheel,
     wheelEntries, wheelSettings, selectRarity, random, shuffleWheel, addPool, deletePool, upsertEntry, deleteEntry, addCharacter, updateCharacter, setPortrait,
-    deleteCharacter, adjustShards, setThreshold, adjustTickets, rollCount, slotCapacity, equippedCount, toggleEquip, spin, validateState };
+    deleteCharacter, adjustShards, setThreshold, adjustTickets, rollCount, slotCapacity, equippedCount, toggleEquip, grantReward, spin, validateState };
 });
 ;
 
-/* ================ 5. CLOUD ACCOUNT AND CAMPAIGN INTERFACE ================ */
-/* Authentication, shared campaign membership, and local-draft recovery UI. */
+;
+/* ================ 4. FIREBASE SERVICE ================ */
+/* One fixed campaign. GM edits and paid spins are revision-checked transactions. */
+(function(){
+  'use strict';
+  const SDK='https://www.gstatic.com/firebasejs/13.5.1/';
+  const C=window.RedlineCore, Cloud=window.RedlineCloud;
+  const MAX_CHARACTERS=60, MAX_CHARACTER_BYTES=600000, MAX_TOTAL_BYTES=3500000;
+  let initialization;
+  const bytes=value=>new TextEncoder().encode(JSON.stringify(value)).length;
+  const canonical=value=>JSON.stringify(value,(_k,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
+  const assert=(ok,message)=>{if(!ok)throw Error(message);};
+  function permission(message){const e=Error(message);e.code='permission-denied';return e;}
+  function load(){if(!initialization)initialization=build().catch(e=>{initialization=null;throw e;});return initialization;}
+  async function build(){
+    if(!/^https?:$/.test(location.protocol))throw Error('Use an HTTP/HTTPS site to connect. Open your GitHub Pages website.');
+    let F,A,D;
+    try{[F,A,D]=await Promise.all([import(SDK+'firebase-app.js'),import(SDK+'firebase-auth.js'),import(SDK+'firebase-firestore.js')]);}
+    catch(cause){const e=Error('Firebase SDK could not load. Check internet access and browser content blockers.');e.code='infinity/sdk';e.cause=cause;throw e;}
+    const app=F.getApps().length?F.getApp():F.initializeApp(window.REDLINE_FIREBASE_CONFIG);
+    const auth=A.getAuth(app),db=D.getFirestore(app);
+    const root=D.doc(db,'infinityWheel','main');
+    const charRef=id=>{assert(Cloud.validID(id)&&id.length<=70,'Invalid character ID in this campaign.');return D.doc(db,'infinityWheel','main','characters',id);};
+    const gm=()=>!!auth.currentUser&&!auth.currentUser.isAnonymous&&auth.currentUser.email?.toLowerCase()===window.INFINITY_GM_EMAIL.toLowerCase();
+    const metaFor=m=>({name:'Infinity Wheel',ownerId:m?.ownerId??(gm()?auth.currentUser.uid:''),revision:m?.revision??0});
+    function wrap(state,c){
+      const eligible=Object.fromEntries(C.wheelEntries(state,c.id).map(e=>[e.id,{name:e.name,source:e.source,notes:e.notes,rarity:e.rarity,poolName:e.poolName}]));
+      const doc={data:c,eligible,paidRolls:C.rollCount(c),equippedCount:C.equippedCount(c)};
+      assert(bytes(doc)<=MAX_CHARACTER_BYTES,'Character "'+c.name+'" is too large to synchronize. Reduce portrait or list sizes and export a backup.');
+      return doc;
+    }
+    function checkState(input){
+      const state=C.validateState(input);
+      assert(state.characters.length<=MAX_CHARACTERS,'The shared campaign supports up to '+MAX_CHARACTERS+' characters.');
+      assert(bytes(state)<=MAX_TOTAL_BYTES,'The campaign is too large. Export a backup and reduce portrait/list sizes.');
+      assert(bytes(state.pendingPools)<=400000,'Pending reward lists are too large.');
+      for(const c of state.characters){
+        assert(Cloud.validID(c.id)&&c.id.length<=70,'The imported character ID is invalid for Firebase.');
+        for(const e of C.wheelEntries(state,c.id))assert(Cloud.validID(e.id),'The imported reward ID is invalid for Firebase.');
+        wrap(state,c);
+      }
+      return state;
+    }
+    async function readIn(tx){
+      const rootSnap=await tx.get(root);
+      if(!rootSnap.exists())return {manifest:null,state:C.newState()};
+      const m=rootSnap.data();
+      assert(Cloud.validID(m.ownerId)&&Number.isSafeInteger(m.revision)&&m.revision>=1&&Array.isArray(m.ids)&&m.ids.length<=MAX_CHARACTERS&&new Set(m.ids).size===m.ids.length,'Invalid Infinity Wheel database manifest.');
+      const snapshots=await Promise.all(m.ids.map(id=>tx.get(charRef(id))));
+      const chars=snapshots.map((s,i)=>{assert(s.exists()&&s.data()?.data?.id===m.ids[i],'The shared campaign has a missing character. Ask the GM to restore a backup.');return s.data().data;});
+      const state=C.validateState({version:C.VERSION,defaultThreshold:m.defaultThreshold,characters:chars,pendingPools:m.pendingPools??[],wheel:{character:'',duration:4}});
+      return {manifest:m,state};
+    }
+    function manifestFor(state,revision,ownerId,lastCharacter='',action='gm',rewardIndex=-1){
+      return {ownerId,revision,ids:state.characters.map(c=>c.id),defaultThreshold:state.defaultThreshold,pendingPools:state.pendingPools,lastCharacter,action,rewardIndex,updatedAt:D.serverTimestamp()};
+    }
+    async function read(){
+      if(!auth.currentUser)throw permission('The guest account is not connected.');
+      return D.runTransaction(db,async tx=>{const {manifest,state}=await readIn(tx);return {meta:metaFor(manifest),payload:Cloud.canonicalPayload(state)};});
+    }
+    async function write(_id,expected,payload){
+      if(!gm())throw permission('Only the GM may edit characters, lists or ticket balances.');
+      const state=checkState(JSON.parse(payload));
+      return D.runTransaction(db,async tx=>{
+        const {manifest,state:before}=await readIn(tx);
+        const oldRevision=manifest?.revision??0;
+        if(oldRevision!==expected)throw new Cloud.ConflictError();
+        if(manifest&&manifest.ownerId!==auth.currentUser.uid)throw permission('This campaign belongs to the configured GM account.');
+        const old=new Map(before.characters.map(c=>[c.id,c]));
+        for(const c of state.characters){
+          const previous=old.get(c.id);
+          if(!previous||canonical(previous)!==canonical(c))tx.set(charRef(c.id),wrap(state,c));
+          old.delete(c.id);
+        }
+        for(const id of old.keys())tx.delete(charRef(id));
+        const revision=oldRevision+1,ownerId=auth.currentUser.uid;
+        tx.set(root,manifestFor(state,revision,ownerId));
+        return {name:'Infinity Wheel',ownerId,revision};
+      });
+    }
+    async function spin(_id,expected,characterId){
+      if(!auth.currentUser)throw permission('Connect to the campaign first.');
+      const seed=C.random();
+      return D.runTransaction(db,async tx=>{
+        const {manifest,state}=await readIn(tx);
+        if(!manifest)throw Error('The GM has not created a character yet.');
+        if(manifest.revision!==expected)throw new Cloud.ConflictError();
+        const c=C.getCharacter(state,characterId);
+        const entries=C.wheelEntries(state,c.id);
+        const outcome=C.spin(state,{characterId:c.id,rng:()=>seed});
+        // Rules can enforce uniqueness for paid-roll IDs without scanning the collection.
+        const rollId='roll-'+c.id+'-'+C.rollCount(c);
+        outcome.result.id=rollId;c.wheel.last.id=rollId;c.rewards.at(-1).id=rollId;
+        C.validateState(state);
+        const revision=manifest.revision+1;
+        tx.set(charRef(c.id),wrap(state,c));
+        tx.update(root,{revision,lastCharacter:c.id,action:'roll',rewardIndex:-1,updatedAt:D.serverTimestamp()});
+        return {meta:{name:'Infinity Wheel',ownerId:manifest.ownerId,revision},payload:Cloud.canonicalPayload(state),outcome:{...outcome,entries}};
+      });
+    }
+    async function equip(_id,expected,characterId,rewardId){
+      if(!auth.currentUser)throw permission('Connect to the campaign first.');
+      return D.runTransaction(db,async tx=>{
+        const {manifest,state}=await readIn(tx);
+        if(!manifest)throw Error('The GM has not created a character yet.');
+        if(manifest.revision!==expected)throw new Cloud.ConflictError();
+        const c=C.getCharacter(state,characterId),rewardIndex=c.rewards.findIndex(r=>r.id===rewardId);
+        if(rewardIndex<0)throw Error('Reward not found.');
+        const equipped=C.toggleEquip(c,rewardId),revision=manifest.revision+1;
+        tx.set(charRef(c.id),wrap(state,c));
+        tx.update(root,{revision,lastCharacter:c.id,action:'equip',rewardIndex,updatedAt:D.serverTimestamp()});
+        return {meta:{name:'Infinity Wheel',ownerId:manifest.ownerId,revision},payload:Cloud.canonicalPayload(state),outcome:{equipped}};
+      });
+    }
+    return {
+      isGM:gm,authState:fn=>A.onAuthStateChanged(auth,fn),
+      guest:()=>A.signInAnonymously(auth),
+      gmLogin:password=>A.signInWithEmailAndPassword(auth,window.INFINITY_GM_EMAIL,password),
+      signOut:()=>A.signOut(auth),
+      read,write,spin,equip,
+      watch:(_id,notice,error)=>D.onSnapshot(root,{includeMetadataChanges:true},snap=>{
+        if(!snap.metadata.fromCache&&!snap.metadata.hasPendingWrites)notice(metaFor(snap.exists()?snap.data():null));
+      },error),
+      diagnose:async()=>{
+        if(!auth.currentUser)throw Error('No Firebase session.');
+        await A.getIdToken(auth.currentUser,true);
+        await D.getDocFromServer(root);
+        return 'Authentication and a live Firestore server read passed.';
+      }
+    };
+  }
+  window.RedlineFirebase={load};
+})();
+
+;
+/* ================ 5. GM AND PLAYER INTERFACE ================ */
+/* Password-only GM login; invisible Firebase anonymous sign-in for players. */
 (function(){
   'use strict';
   function mount(adapter){
-    const C=window.RedlineCore,Cloud=window.RedlineCloud;
+    const C=window.RedlineCore, Cloud=window.RedlineCloud;
     const dialog=document.querySelector('#cloud-dialog'),content=document.querySelector('#cloud-content');
-    if(!dialog||!content||!Cloud||!window.RedlineFirebase)return null;
+    let backend=null,user=null,session=null,initializing=null,busy=false,error='',check='',generation=0,guesting=false;
+    const PREFS='infinity-wheel.prefs.v1', DRAFT='infinity-wheel.gm-draft.';
     const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    let backend=null,user=null,session=null,guest=null,initializing=null,busy=false,error='',authKnown=false,diagnostic=null;
-    const KEY='redline.v4.cloud.';
-    const get=key=>{try{return localStorage.getItem(KEY+key);}catch{return null;}};
-    const set=(key,value)=>{try{localStorage.setItem(KEY+key,value);return true;}catch{return false;}};
-    const remove=key=>{try{localStorage.removeItem(KEY+key);}catch{}};
-    const safeJSON=value=>{try{return JSON.parse(value);}catch{return null;}};
-    const prefsKey=(uid,cid)=>'prefs.'+uid+'.'+cid;
-    const draftKey=(uid,cid)=>'draft.'+uid+'.'+cid;
-    const lastKey=uid=>'last.'+uid;
-    const phaseLabel=phase=>({connecting:'Connecting',synced:'Cloud synced',pending:'Pending sync',saving:'Saving…',offline:'Offline draft',conflict:'Conflict — paused',revoked:'Access changed'}[phase]||'Cloud');
-    const payload=state=>Cloud.canonicalPayload(state);
-    function reportError(err){
-      if(err?.step&&err?.code==='permission-denied')return err.step+' was denied. Publish the updated firestore.rules from Firebase-Setup, then retry. If testing a campaign, confirm the GM invited your account.';
-      if(err?.code==='auth/unauthorized-domain')return 'This domain is not authorized. Add '+(location.hostname||'your website hostname')+' in Firebase Authentication → Settings → Authorized domains.';
-      if(err?.code==='auth/too-many-requests')return 'Firebase temporarily limited authentication requests. Wait before trying again.';
-      if(err?.code==='auth/weak-password')return 'Choose a password that satisfies the Firebase password policy.';
-      if(err?.code==='auth/invalid-email')return 'Enter a valid email address.';
-      if(err?.code==='auth/operation-not-allowed')return 'Enable Email/Password in Firebase Authentication first.';
-      if(err?.code==='auth/invalid-api-key')return 'Firebase rejected the API key. Verify the Firebase configuration in section 1 of app.js against your project settings.';
-      if(err?.code==='auth/invalid-credential'||err?.code==='auth/wrong-password')return 'Email or password is incorrect.';
-      if(err?.code==='auth/email-already-in-use')return 'This email already has an account. Sign in instead.';
-      if(err?.code==='permission-denied')return 'Access denied. Ask the GM to invite your exact account ID, or check that the supplied Firestore rules have been published.';
-      if(err?.code==='unavailable'||err?.code==='auth/network-request-failed')return 'Firebase is unavailable. Check your internet connection and try again.';
-      return err?.message||'Cloud operation failed.';
+    const get=key=>{try{return localStorage.getItem(key);}catch{return null;}};
+    const set=(key,value)=>{try{localStorage.setItem(key,value);return true;}catch{return false;}};
+    const remove=key=>{try{localStorage.removeItem(key);}catch{}};
+    const json=value=>{try{return JSON.parse(value);}catch{return null;}};
+    const phaseLabel=phase=>({connecting:'Connecting…',synced:'Live',pending:'Pending',saving:'Saving…',rolling:'Rolling…',offline:'Offline',conflict:'Conflict',revoked:'Access changed'}[phase]||'Not connected');
+    const role=()=>session?.role==='gm'?'gm':'player';
+    function explain(err){
+      const code=String(err?.code||'');
+      if(/api-key.*(?:invalid|not-valid)|invalid-api-key/i.test(code+' '+String(err?.message)))return 'Firebase rejected the API key. In Project settings → Your apps → WheelofSamuel → Config, copy the exact apiKey into section 1 of app.js, then redeploy. Do not copy it from a screenshot.';
+      if(code==='auth/operation-not-allowed')return 'Enable both Anonymous and Email/Password in Firebase Authentication → Sign-in method.';
+      if(code==='auth/invalid-credential'||code==='auth/wrong-password'||code==='auth/user-not-found')return 'GM login failed. Check the GM account and password in Firebase Authentication.';
+      if(code==='auth/unauthorized-domain')return 'Authorize '+location.hostname+' in Firebase Authentication → Settings → Authorized domains.';
+      if(code==='permission-denied')return 'Firebase denied access. Publish the Infinity Wheel rules with your actual GM user UID. Verify you are using the right Firebase project.';
+      if(code==='unavailable'||code==='auth/network-request-failed')return 'Cannot reach Firebase. Check your internet connection and try again.';
+      if(code==='redline/conflict')return 'Another player or the GM changed the campaign. Your draft was preserved if present; retry or reload before rolling.';
+      return err?.message||'Connection failed.';
     }
     function status(){
       const btn=document.querySelector('#cloud-button'),label=document.querySelector('#cloud-button-label');
-      if(label)label.textContent=session?phaseLabel(session.phase):user?'Cloud ready':'Cloud';
-      if(btn){btn.classList.toggle('connected',session?.phase==='synced');btn.classList.toggle('attention',!!session&&['offline','conflict','revoked'].includes(session.phase));}
+      if(label)label.textContent=role()==='gm'?'GM panel':'GM login';
+      if(btn){btn.classList.toggle('connected',session?.phase==='synced');btn.classList.toggle('attention',!!error||!!session&&['offline','conflict','revoked'].includes(session.phase));}
       adapter.status?.();
-      if(dialog.open){
-        const el=document.querySelector('#cloud-live-status');
-        if(el&&session)el.textContent=phaseLabel(session.phase)+(session.message?' — '+session.message:'');
-        // Update membership/role and available actions without overwriting a form being typed in.
-        if(!document.activeElement?.matches?.('#cloud-dialog input:not([readonly]), #cloud-dialog select'))render();
-      }
+      if(dialog.open&&!document.activeElement?.matches?.('#cloud-dialog input'))render();
     }
-    function applyRemote(data,first=false,uid=user?.uid,cid=session?.id){
-      const next=C.validateState(JSON.parse(data));
-      const prev=first?safeJSON(get(prefsKey(uid,cid))):adapter.getState().wheel;
-      if(prev){
-        if(next.characters.some(c=>c.id===prev.character))next.wheel.character=prev.character;
-        if([0,2,4,6].includes(prev.duration))next.wheel.duration=prev.duration;
-      }
-      if(!next.wheel.character)next.wheel.character=next.characters[0]?.id??'';
+    function applyRemote(payload){
+      const next=C.validateState(JSON.parse(payload));
+      const pref=json(get(PREFS))||adapter.getState().wheel;
+      if(next.characters.some(c=>c.id===pref.character))next.wheel.character=pref.character;
+      else next.wheel.character='';
+      if([0,2,4,6].includes(pref.duration))next.wheel.duration=pref.duration;
       adapter.applyState(next);
     }
-    async function connect(id){
-      if(!user||!backend)throw Error('Sign in before connecting to a campaign.');
-      if(!Cloud.validID(id))throw Error('Paste a valid campaign ID.');
-      if(session)throw Error('Disconnect from the current campaign first.');
-      const uid=user.uid;
-      guest=JSON.parse(JSON.stringify(adapter.getState()));
-      let first=true;
-      const candidate=new Cloud.Session({
-        backend,id,uid,
-        apply:data=>{if(session!==candidate)return;applyRemote(data,first,uid,id);first=false;},
+    function disconnect(){if(session){if(session.meta)session.disconnect();else{session.disposed=true;session.stop?.();}session=null;}status();}
+    async function connect(account,token){
+      const uid=account.uid;
+      const candidate=new Cloud.Session({backend,id:'main',uid,apply:value=>{if(session===candidate&&token===generation)applyRemote(value);},
         status:()=>{if(session===candidate)status();},
-        readDraft:()=>safeJSON(get(draftKey(uid,id))),
-        writeDraft:draft=>{if(!set(draftKey(uid,id),JSON.stringify(draft)))adapter.toast('Local draft storage is full; export a backup before leaving.',true);},
-        clearDraft:()=>remove(draftKey(uid,id))
-      });
+        readDraft:()=>account.isAnonymous?null:json(get(DRAFT+uid)),
+        writeDraft:draft=>{if(!set(DRAFT+uid,JSON.stringify(draft)))adapter.toast('Local draft storage is full; export a backup.',true);},
+        clearDraft:()=>remove(DRAFT+uid)});
       session=candidate;status();
-      try{
-        await candidate.connect();
-        if(session!==candidate)return;
-        set(lastKey(uid),id);
-        adapter.toast('Connected to '+candidate.meta.name+'.');
-      }catch(err){
-        if(session===candidate){
-          // Do not call disconnect/cache on an uninitialized session: it might erase a preexisting draft.
-          candidate.disposed=true;candidate.stop?.();session=null;
-          if(guest)adapter.applyState(guest);guest=null;
-        }
-        throw err;
-      }finally{status();}
-    }
-    function disconnect({forget=true}={}){
-      if(!session)return;
-      const old=session;old.disconnect();session=null;
-      if(forget)remove(lastKey(old.uid));
-      if(guest){adapter.applyState(guest);guest=null;}
-      status();
+      try{await candidate.connect();if(session===candidate){error='';status();}}
+      catch(err){if(session===candidate){candidate.disposed=true;session=null;error=explain(err);status();}}
     }
     async function initialize(){
       if(backend)return backend;
@@ -720,148 +705,104 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
       initializing=window.RedlineFirebase.load().then(b=>{
         backend=b;
         b.authState(async account=>{
-          const previous=user?.uid;
-          if(session&&session.uid!==account?.uid)disconnect({forget:false});
-          user=account;if(previous!==account?.uid)diagnostic=null;authKnown=true;error='';status();if(dialog.open)render();
-          if(account&&previous!==account.uid&&!session){
-            const remembered=get(lastKey(account.uid));
-            if(remembered){
-              try{await connect(remembered);}
-              catch(err){error=reportError(err);adapter.toast(error,true);}
-              status();if(dialog.open)render();
-            }
-          }
+          const token=++generation;
+          disconnect();user=account;error='';check='';
+          if(!account){
+            if(guesting)return;
+            guesting=true;
+            try{await b.guest();}
+            catch(err){error=explain(err);status();}
+            finally{guesting=false;}
+          }else await connect(account,token);
+          status();
         });
         return b;
-      }).catch(err=>{error=reportError(err);throw err;}).finally(()=>{initializing=null;status();if(dialog.open)render();});
+      }).catch(err=>{error=explain(err);throw err;}).finally(()=>{initializing=null;status();});
       return initializing;
     }
-    function button(text,action,style='secondary',extra=''){
-      return '<button type="button" class="button '+style+'" data-cloud-action="'+action+'" '+extra+(busy?' disabled':'')+'>'+text+'</button>';
-    }
-    function infoField(label,value,action){
-      return '<div class="cloud-code"><label class="field"><span>'+label+'</span><input readonly value="'+esc(value)+'"></label>'+button('Copy',action,'secondary compact')+'</div>';
-    }
+    const button=(label,action,style='secondary')=>'<button type="button" class="button '+style+'" data-cloud-action="'+action+'"'+(busy?' disabled':'')+'>'+label+'</button>';
     function render(){
       if(!dialog.open)return;
-      let body='';
-      if(/^file:$/.test(location.protocol)){
-        body='<div class="cloud-alert"><strong>Open REDLINE through a local server or GitHub Pages.</strong><p>Local mode still works from this HTML file. Cloud sign-in requires HTTP or HTTPS.</p><code>python -m http.server 8000</code><p>Then open http://localhost:8000.</p></div>';
-      }else if(!backend||!authKnown){
-        body='<p class="dialog-copy">'+(error?'Firebase is not connected. Your local campaign remains available.':'Connecting to Firebase…')+'</p>'+button('Retry connection','retry-init','secondary');
-      }else if(!user){
-        body='<p class="dialog-copy">Sign in to create a campaign as GM or join a campaign you have been invited to.</p><form data-cloud-form="auth"><label class="field"><span>Email</span><input name="email" type="email" required autocomplete="email"></label><label class="field"><span>Password</span><input name="password" type="password" minlength="6" required autocomplete="current-password"></label><div class="cloud-form-actions"><button class="button primary" type="submit" value="signin"'+(busy?' disabled':'')+'>Sign in</button><button class="button secondary" type="submit" value="register"'+(busy?' disabled':'')+'>Create account</button></div>'+button('Reset password','reset-password','subtle compact')+'</form>';
+      const connected=session?.phase==='synced';
+      const phase=session?phaseLabel(session.phase):(initializing?'Connecting…':'Not connected');
+      let body='<div class="cloud-account infinity-cloud-status"><span class="cloud-indicator '+(connected?'connected':'')+'"></span><div><strong>'+ (role()==='gm'?'Game Master':'Player mode')+'</strong><span>'+esc(phase)+(session?' · revision '+session.revision:'')+'</span></div></div>';
+      if(/^file:$/.test(location.protocol))body+='<div class="cloud-alert"><strong>Open the hosted website</strong><p>Firebase needs an HTTP or HTTPS address. Use your GitHub Pages site, or run a local server for testing.</p><code>python -m http.server 8000</code></div>';
+      else if(role()==='gm'){
+        body+='<p class="dialog-copy">You can manage all characters, grant rewards, edit lists and adjust tickets or shards.</p>'+button('Return to player mode','exit','secondary full');
       }else{
-        body='<div class="cloud-account"><span class="cloud-indicator connected"></span><div class="min-0"><strong>'+esc(user.email??'Signed-in account')+'</strong><span>Firebase account</span></div>'+button('Sign out','signout','subtle compact')+'</div>'+infoField('Your account ID (give this to your GM)',user.uid,'copy-uid');
-        if(!session){
-          body+='<div class="cloud-block"><h3>Join a shared campaign</h3><p class="help">Your GM first needs to invite your account ID. Joining leaves your local campaign intact.</p><form data-cloud-form="join"><label class="field"><span>Campaign ID</span><input name="campaign" required maxlength="128" placeholder="Paste campaign ID"></label><button class="button primary full" type="submit"'+(busy?' disabled':'')+'>Join campaign</button></form></div>'+
-          '<div class="cloud-block"><h3>Create a campaign (GM)</h3><p class="help">Creates a shared cloud campaign using the current local data. You control access.</p><form data-cloud-form="create"><label class="field"><span>Campaign name</span><input name="name" required maxlength="80" placeholder="My campaign"></label><button class="button secondary full" type="submit"'+(busy?' disabled':'')+'>Create shared campaign</button></form></div>';
-        }else if(!session.meta){
-          body+='<p class="dialog-copy">Connecting to the selected campaign…</p>';
-        }else{
-          const role=session.role;
-          body+='<div class="cloud-campaign"><div><h3>'+esc(session.meta.name)+'</h3><span class="cloud-role">'+(role==='gm'?'GM / Owner':role==='editor'?'Player · Collaborator':role==='viewer'?'Player · Viewer':'Access removed')+'</span></div><p id="cloud-live-status" role="status">'+esc(phaseLabel(session.phase))+(session.message?' — '+esc(session.message):'')+'</p><p class="help">Cloud revision '+session.revision+'</p></div>'+
-            infoField('Campaign ID',session.id,'copy-campaign')+
-            '<div class="cloud-form-actions">'+button('Retry sync','retry-sync','secondary compact','')+button('Reload cloud','reload','secondary compact')+button('Disconnect','disconnect','subtle compact')+'</div>'+
-            (session.pending!==null?'<div class="cloud-alert"><strong>Unsynced local draft</strong><p>Export your campaign before discarding this draft. A conflicting cloud edit is never overwritten automatically.</p>'+button('Export draft','export-draft','secondary compact')+'</div>':'');
-          if(role==='gm'){
-            const members=[...session.meta.editors.map(uid=>({uid,role:'Editor'})),...session.meta.viewers.map(uid=>({uid,role:'Viewer'}))];
-            body+='<div class="cloud-block"><h3>Manage player access</h3><p class="help">Ask a player to sign in and send you their account ID. Collaborators can edit all character sheets, manage reward lists, and roll. Only you can manage invitations. Viewer access is optional.</p><form data-cloud-form="invite"><label class="field"><span>Account ID</span><input name="uid" required maxlength="128" placeholder="Paste player account ID"></label><label class="field"><span>Role</span><select name="role"><option value="editor">Collaborator (edit and roll)</option><option value="viewer">Viewer (read only)</option></select></label><button type="submit" class="button primary full"'+(busy?' disabled':'')+'>Add or update access</button></form><div class="member-list">'+(members.length?members.map(m=>'<div class="member-row"><div class="min-0"><strong>'+esc(m.role)+'</strong><span>'+esc(m.uid)+'</span></div>'+button('Remove','remove-member','danger-text compact','data-uid="'+esc(m.uid)+'"')+'</div>').join(''):'<p class="help">No invited players yet.</p>')+'</div></div>';
-          }else if(role==='viewer')body+='<p class="cloud-alert">You can browse all character sheets and reward lists. Only the GM and editors can make changes.</p>';
-        }
+        body+='<p class="dialog-copy">Players choose a character, spend its tickets and equip collected rewards. The GM manages lists and balances.</p><form data-cloud-form="gm-login"><label class="field"><span>GM password</span><input name="password" type="password" autocomplete="current-password" required placeholder="Enter your GM password"></label><button class="button primary full" type="submit"'+(busy?' disabled':'')+'>Unlock GM controls</button></form>';
       }
-      if(/^https?:$/.test(location.protocol)){
-        body+='<div class="cloud-block"><h3>Connection check</h3><p class="help">Project: <strong>'+esc(window.REDLINE_FIREBASE_CONFIG.projectId)+'</strong>. For GitHub Pages, add the hostname below to Firebase Authentication → Settings → Authorized domains.</p>'+infoField('Website hostname',location.hostname,'copy-host')+
-          (user?'<p class="help">Verifies your sign-in and creates, reads and removes a temporary test document. Campaign data is not changed.</p>'+button(busy?'Please wait…':'Test Firebase connection','diagnose','secondary full')+(diagnostic?'<div class="cloud-check" role="status"><strong>Connection test passed</strong><ul>'+diagnostic.map(x=>'<li>✓ '+esc(x)+'</li>').join('')+'</ul></div>':''):'<p class="help">Sign in to run the database connection test.</p>')+'</div>';
-      }
-      content.innerHTML='<div class="dialog-head"><h2 id="cloud-title">Firebase Cloud</h2><button class="icon-button" data-cloud-action="close" aria-label="Close dialog">×</button></div><div class="cloud-dialog-body">'+(error?'<p class="cloud-error" role="alert">'+esc(error)+'</p>':'')+body+'</div>';
+      if(session?.message)body+='<div class="cloud-alert">'+esc(session.message)+'</div>';
+      if(session?.pending!==null&&session)body+='<div class="cloud-alert"><strong>Unsynced GM draft</strong><p>Export your draft before discarding it.</p>'+button('Export draft','export','secondary compact')+'</div>';
+      body+='<div class="cloud-form-actions">'+button('Retry connection','retry','secondary compact')+(session?button('Reload cloud','reload','secondary compact'):'')+(user?button('Test connection','diagnose','secondary compact'):'')+'</div>';
+      if(check)body+='<div class="cloud-check" role="status">'+esc(check)+'</div>';
+      if(/^https?:$/.test(location.protocol))body+='<div class="cloud-block"><h3>Firebase project</h3><div class="cloud-code"><label class="field"><span>Authorized website hostname</span><input readonly value="'+esc(location.hostname)+'"></label>'+button('Copy','copy-host','secondary compact')+'</div><p class="help">Project: '+esc(window.REDLINE_FIREBASE_CONFIG.projectId)+' · '+esc(window.INFINITY_GM_EMAIL)+'</p><a class="text-link" href="https://console.firebase.google.com/project/rolls-5e61c/settings/general" target="_blank" rel="noopener noreferrer">Open Firebase project settings ↗</a></div>';
+      content.innerHTML='<div class="dialog-head"><h2 id="cloud-title">Infinity Wheel · GM</h2><button class="icon-button" data-cloud-action="close" aria-label="Close dialog">×</button></div><div class="cloud-dialog-body">'+(error?'<p class="cloud-error" role="alert">'+esc(error)+'</p>':'')+body+'</div>';
     }
     async function operate(fn){
-      if(busy)return;busy=true;error='';render();
-      try{await fn();}catch(err){error=reportError(err);}
+      if(busy)return;busy=true;error='';check='';render();
+      try{await fn();}catch(err){error=explain(err);}
       finally{busy=false;render();status();}
     }
-    function open(){
-      if(!dialog.open)dialog.showModal();
-      error='';render();
-      if(!backend)initialize().catch(()=>{});
-    }
-    async function copy(value){
-      try{await navigator.clipboard.writeText(value);adapter.toast('Copied.');}
-      catch{adapter.toast('Select and copy the ID from the field.');}
-    }
-    dialog.addEventListener('click',e=>{
-      if(e.target===dialog){dialog.close();return;}
-      const t=e.target.closest('[data-cloud-action]');if(!t||t.disabled)return;
-      const action=t.dataset.cloudAction;if(action==='diagnose')diagnostic=null;
+    function open(){if(!dialog.open)dialog.showModal();render();if(!backend&&/^https?:$/.test(location.protocol))initialize().catch(()=>{});}
+    dialog.addEventListener('click',event=>{
+      if(event.target===dialog){dialog.close();return;}
+      const t=event.target.closest('[data-cloud-action]');if(!t||t.disabled)return;
+      const action=t.dataset.cloudAction;
       if(action==='close'){dialog.close();return;}
-      if(action==='copy-uid'){copy(user?.uid??'');return;}
-      if(action==='copy-host'){copy(location.hostname);return;}
-      if(action==='copy-campaign'){copy(session?.id??'');return;}
-      if(action==='export-draft'){adapter.exportBackup();return;}
-      // Read the email before rendering a loading state (which replaces the form).
-      const resetEmail=action==='reset-password'?content.querySelector('input[name=email]')?.value:null;
+      if(action==='export'){adapter.exportBackup();return;}
+      if(action==='copy-host'){navigator.clipboard?.writeText(location.hostname).then(()=>adapter.toast('Hostname copied.')).catch(()=>adapter.toast('Select and copy the hostname.'));return;}
       operate(async()=>{
-        if(action==='retry-init'){await initialize();return;}
-        if(action==='retry-sync'){await session?.retry();return;}
-        if(action==='diagnose'){diagnostic=null;diagnostic=await backend.diagnose(session?.id||'');adapter.toast('Firebase connection test passed.');return;}
-        if(action==='reload'){
-          if(session?.working||session?.refreshing)throw Error('Wait for the current cloud operation to finish.');
-          if(session?.pending!==null&&!window.confirm('Discard the unsynced draft and reload from Firebase? Export it first if you need it.'))return;
-          await session?.refresh({discard:true});return;
-        }
-        if(action==='disconnect'||action==='signout'){
-          if(session?.pending!==null&&session&&!window.confirm('Unsynced changes are retained on this device. Disconnect anyway?'))return;
-          disconnect();
-          if(action==='signout')await backend.signOut();
-          return;
-        }
-        if(action==='remove-member'){
-          if(!window.confirm('Remove this account’s campaign access?'))return;
-          session.meta=await backend.membership(session.id,t.dataset.uid,'remove');return;
-        }
-        if(action==='reset-password'){
-          if(!resetEmail)throw Error('Enter your account email first.');
-          await backend.resetPassword(resetEmail);adapter.toast('Password reset requested. Check your inbox.');
-        }
+        if(action==='retry'){
+          if(session)await session.retry();
+          else{const b=await initialize();if(user)await connect(user,++generation);else await b.guest();}
+        }else if(action==='reload'){
+          if(!session)return;
+          if(session.working||session.refreshing)throw Error('Wait for the current cloud operation to finish.');
+          if(session.pending!==null&&!window.confirm('Discard the unsynced draft? Export it first if you need it.'))return;
+          await session.refresh({discard:true});
+        }else if(action==='exit'){
+          if(session?.pending!==null&&session&&!window.confirm('A draft is still pending. Return to player mode?'))return;
+          await backend.signOut();
+        }else if(action==='diagnose'){check=await backend.diagnose();}
       });
     });
-    dialog.addEventListener('submit',e=>{
-      e.preventDefault();const form=e.target,kind=form.dataset.cloudForm;if(!kind)return;
-      const values=new FormData(form),submitter=e.submitter?.value;
-      operate(async()=>{
-        if(kind==='auth'){
-          const email=String(values.get('email')).trim(),password=String(values.get('password'));
-          if(submitter==='register')await backend.register(email,password);else await backend.signIn(email,password);
-        }else if(kind==='join'){await connect(String(values.get('campaign')).trim());}
-        else if(kind==='create'){
-          const id=await backend.create(values.get('name'),payload(adapter.getState()));
-          await connect(id);
-        }else if(kind==='invite'){
-          session.meta=await backend.membership(session.id,String(values.get('uid')).trim(),values.get('role'));
-          adapter.toast('Player access updated.');
-        }
-      });
+    dialog.addEventListener('submit',event=>{
+      event.preventDefault();
+      if(event.target.dataset.cloudForm!=='gm-login')return;
+      const password=String(new FormData(event.target).get('password')||'');
+      operate(async()=>{if(!password)throw Error('Enter the GM password.');const b=await initialize();await b.gmLogin(password);});
     });
     function save(){
-      if(!session)return false;
-      set(prefsKey(session.uid,session.id),JSON.stringify(adapter.getState().wheel));
-      try{session.stage(payload(adapter.getState()));}
-      catch(err){adapter.toast(reportError(err),true);}
+      set(PREFS,JSON.stringify(adapter.getState().wheel));
+      if(session?.role==='gm'){
+        try{session.stage(Cloud.canonicalPayload(adapter.getState()));}
+        catch(err){adapter.toast(explain(err),true);}
+      }
       return true;
+    }
+    async function roll(id){
+      if(!session)throw Error('Connect to Firebase first.');
+      try{return await session.roll(id);}
+      catch(err){throw Error(explain(err));}
+    }
+    async function equip(id,rewardId){
+      if(!session)throw Error('Connect to Firebase first.');
+      try{return await session.equip(id,rewardId);}
+      catch(err){throw Error(explain(err));}
     }
     if(/^https?:$/.test(location.protocol))initialize().catch(()=>{});
     window.addEventListener('online',()=>{if(session?.phase==='offline')session.retry();});
-    window.addEventListener('beforeunload',event=>{
-      if(session?.pending!==null&&session){event.preventDefault();event.returnValue='';}
-    });
-    return {open,save,isConnected:()=>!!session,canEdit:()=>!session||session.editable,label:()=>session?phaseLabel(session.phase):'',phase:()=>session?.phase??'local',role:()=>session?.role??''};
+    window.addEventListener('beforeunload',event=>{if(session?.pending!==null&&session){event.preventDefault();event.returnValue='';}});
+    return {open,save,roll,equip,role,isConnected:()=>!!session,canEdit:()=>!!session&&session.role==='gm'&&session.editable,
+      canSpin:()=>!!session&&session.phase==='synced'&&!session.working&&!session.refreshing&&session.pending===null,
+      label:()=>session?phaseLabel(session.phase):error?'Connection error':'Not connected',phase:()=>session?.phase??'local'};
   }
   window.RedlineCloudUI={mount};
 })();
-;
 
-/* ================ 6. RESPONSIVE WHEEL SIZING ================ */
+;
+/* ================ 6. RESPONSIVE WHEEL SIZE ================ */
 (function(root,factory){
   const api=factory();
   if(typeof module==='object'&&module.exports)module.exports=api;else root.RedlineLayout=api;
@@ -877,11 +818,11 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
 });
 ;
 
+;
 /* ================ 7. MAIN APPLICATION ================ */
 (function () {
   'use strict';
   const C = window.RedlineCore;
-  const KEY = 'redline.roll-manager.v1';
   const page = document.querySelector('#page');
   const dialog = document.querySelector('#dialog');
   const dialogContent = document.querySelector('#dialog-content');
@@ -893,53 +834,51 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
   const selected = (a, b) => a === b ? ' selected' : '';
   const disabled = yes => yes ? ' disabled' : '';
   const routes = { wheel:'Wheel', library:'Reward lists', characters:'Characters' };
-  const PALETTE = ['#bb3847','#2b2d33','#d5d5d8','#7d2634','#51545b','#eeeeef','#9c2c3b','#222329'];
+  const PALETTE = ['#ff83bb','#ffc576','#ffea89','#91edb9','#78d8fa','#a8a0ff','#ed9ff8','#ff9c99'];
   const TAU = Math.PI * 2;
-  let state = C.newState(), storageOK = true, saved = false;
+  let state = C.newState();
   let activeRoute = 'wheel', detailId = '', search = '', rosterSearch = '', libraryRarity = C.ALL, rotation = 0, spinning = false;
   let frame = 0, resizeObserver = null, onDialogSubmit = null;
-  const foldedGroups = new Map();
+  const foldedGroups = new Map(), previewResults=new Map();
   let cloudUI=null;
-  const allowedReadActions=new Set(['cloud','data','export','close-dialog','select-character','view-character','character-to-wheel','character-to-library','copy-summary','reset-position','send-pool','send-all']);
-  function campaignEditable(){return !cloudUI||cloudUI.canEdit();}
-  function requireEdit(){if(!campaignEditable())throw Error('This shared campaign is read-only or cloud sync is paused.');}
+  const allowedReadActions=new Set(['cloud','close-dialog','select-character','view-character','character-to-wheel','character-to-library','copy-summary','reset-position','send-pool','send-all','spin','preview','toggle-equip']);
+  function campaignEditable(){return !!cloudUI?.canEdit();}
+  const canSpin=()=>!!cloudUI?.canSpin();
+  const isGM=()=>cloudUI?.role?.()==='gm';
+  function requireEdit(){if(!campaignEditable())throw Error('Game Master access is required. Unlock GM mode or reconnect first.');}
   function syncControls(){
-    const editable=campaignEditable();
+    const editable=campaignEditable(),gm=isGM();
     document.querySelectorAll('[data-action]').forEach(el=>{
       if(el.tagName!=='BUTTON'||allowedReadActions.has(el.dataset.action))return;
+      el.hidden=!gm;
       if(!editable&&!el.disabled){el.disabled=true;el.dataset.cloudDisabled='1';}
       else if(editable&&el.dataset.cloudDisabled==='1'){el.disabled=false;delete el.dataset.cloudDisabled;}
     });
     const filter=document.querySelector('#rarity-select');
-    if(filter&&filter.tagName==='SELECT'){if(!editable&&!filter.disabled){filter.disabled=true;filter.dataset.cloudDisabled='1';}else if(editable&&filter.dataset.cloudDisabled==='1'){filter.disabled=false;delete filter.dataset.cloudDisabled;}}
+    if(filter&&filter.tagName==='SELECT'){filter.disabled=!editable||spinning||!currentCharacter();if(filter.closest('.field'))filter.closest('.field').hidden=!gm;}
+    const paid=document.querySelector('[data-action="spin"]');
+    if(paid&&paid.tagName==='BUTTON')paid.disabled=spinning||!canSpin()||!currentCharacter()?.tickets||!C.wheelEntries(state).length;
+    document.querySelectorAll('button[data-action="toggle-equip"]').forEach(el=>{
+      if(!canSpin()&&!el.disabled){el.disabled=true;el.dataset.onlineDisabled='1';}
+      else if(canSpin()&&el.dataset.onlineDisabled==='1'){el.disabled=false;delete el.dataset.onlineDisabled;}
+    });
     const notice=document.querySelector('#campaign-notice');
     if(notice){
-      const label=cloudUI?.role?.()==='viewer'?'Read-only campaign — you can browse sheets, but only collaborators and the GM can make changes.':cloudUI?.phase?.()==='conflict'?'Cloud conflict — open Cloud to export your draft or reload the shared campaign.':cloudUI?.phase?.()==='revoked'?'Cloud access changed — open Cloud to recover your draft or reconnect.':'';
+      const phase=cloudUI?.phase?.();
+      const label=phase==='conflict'?'Cloud conflict — open GM panel to reload or export your draft.':phase==='revoked'?'Cloud access changed — reconnect or contact your GM.':phase==='offline'?'Cloud connection interrupted — open GM login and select Retry connection. No password is needed to reconnect as a player.':'';
       notice.hidden=!label;notice.textContent=label;
     }
     const footer=document.querySelector('.footer span:last-child');
-    if(footer)footer.textContent=cloudUI?.isConnected()?'Shared Firebase campaign':'Local campaign workspace';
+    if(footer)footer.textContent=gm?'Game Master workspace':'Choose a character and play';
+    if(document.body?.dataset)document.body.dataset.mode=gm?'gm':'player';
   }
-  try {
-    const raw = localStorage.getItem(KEY);
-    if (raw) { state = C.validateState(JSON.parse(raw)); saved = true; }
-  } catch (error) { storageOK = false; setTimeout(() => toast('Could not load local data. Existing storage will not be overwritten until you make a change.', true), 0); }
-
-  function storageStatus() {
-    const s = document.querySelector('#storage-state');
-    s.classList.toggle('offline', !storageOK);
-    s.querySelector('span:last-child').textContent = cloudUI?.isConnected()?cloudUI.label():storageOK ? (saved ? 'Saved on this device' : 'Local data') : 'Session only — export backup';
+  function storageStatus(){
+    const s=document.querySelector('#storage-state');
+    const label=cloudUI?.label()||'Connecting…';
+    s.classList.toggle('offline',label==='Connection error'||label==='Offline');
+    s.querySelector('span:last-child').textContent=label;
   }
-  function save() {
-    if(cloudUI?.save()){storageStatus();return;}
-    try {
-      localStorage.setItem(KEY, JSON.stringify(state));
-      storageOK = true; saved = true;
-    } catch (error) {
-      storageOK = false; toast('Browser storage is unavailable or full. Export a backup to keep your data.', true);
-    }
-    storageStatus();
-  }
+  function save(){cloudUI?.save();storageStatus();}
   function commit(message) {
     C.reconcileWheel(state); save(); render();
     if (message) toast(message);
@@ -1016,18 +955,18 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
     const settings = C.wheelSettings(state);
     const charOptions = characterOptions(state.wheel.character,true);
     const poolButtons = (c?.pools??[]).map(p=>'<div class="source-option"><span>'+esc(p.name)+'</span><span class="source-count">'+fmt(p.entries.length)+'</span></div>').join('') || '<p class="panel-empty">'+(c?'No lists yet.':'Choose a character to load their personal lists.')+'</p>';
-    const wheelStatus = spinning ? 'Spinning' : entries.length ? 'Ready to spin' : 'No eligible rewards';
-    const wheelHeader='<div class="wheel-heading"><div class="wheel-title"><h1>Reward wheel</h1><p>'+esc(poolName)+' <span class="sep">/</span> '+(settings.rarity===C.ALL?'All rarities':esc(settings.rarity))+'</p></div><label class="field wheel-character-field"><span>Rolling for</span><select id="character-select"'+disabled(spinning)+'>'+charOptions+'</select></label></div>';
+    const wheelStatus = spinning ? 'Destiny in motion' : entries.length ? 'Ready to spin' : 'No eligible rewards';
+    const wheelHeader='<div class="wheel-heading"><div class="wheel-title"><h1>Infinity Wheel</h1><p>'+esc(poolName)+' <span class="sep">/</span> '+(settings.rarity===C.ALL?'All rarities':esc(settings.rarity))+'</p></div><label class="field wheel-character-field"><span>Choose your character</span><select id="character-select"'+disabled(spinning)+'>'+charOptions+'</select></label></div>';
     page.innerHTML = '<div class="wheel-page">'+wheelHeader+
       '<div class="wheel-layout-v2">'+
-      '<aside class="wheel-left"><section class="panel source-panel"><div class="panel-head"><div><h2>Reward pool</h2><p>Selected character only</p></div></div><div class="source-list">'+poolButtons+'</div><div class="side-footer"><a class="text-link" href="#library">Manage reward lists ↗</a></div></section>'+
+      '<aside class="wheel-left"><section class="panel source-panel"><div class="panel-head"><div><h2>Reward pool</h2><p>Selected character only</p></div></div><div class="source-list">'+poolButtons+'</div><div class="side-footer"><a class="text-link" href="#library">View reward lists ↗</a></div></section>'+
       '<section class="panel controls filter-panel"><div class="panel-head"><h2>Spin settings</h2></div><label class="field"><span>Rarity filter</span><select id="rarity-select"'+disabled(spinning||!c)+'>'+rarityOptions(settings.rarity,true)+'</select></label>'+
       '<label class="field"><span>Animation duration</span><select id="duration-select"'+disabled(spinning)+'>'+[0,2,4,6].map(s=>'<option value="'+s+'"'+selected(state.wheel.duration,s)+'>'+(s===0?'Instant':s+' seconds')+'</option>').join('')+'</select></label>'+
       '<div class="inline-actions">'+button('↻ Shuffle','shuffle','secondary compact','',spinning||entries.length<2)+button('Reset position','reset-position','subtle compact','',spinning)+'</div><p class="help">Every eligible entry has an equal chance.</p></section></aside>'+
-      '<section class="wheel-center" aria-label="Spinning wheel"><div class="wheel-stage"><div class="wheel-assembly '+(spinning?'is-spinning':'')+'"><div class="wheel-pointer" aria-hidden="true"></div><canvas id="wheel-canvas" width="600" height="600" role="img" aria-label="'+esc('Reward wheel with '+entries.length+' entries')+'"></canvas><div class="wheel-hub" aria-hidden="true"><span>R<span class="red">.</span></span></div></div>'+
+      '<section class="wheel-center" aria-label="Spinning wheel"><div class="wheel-stage"><div class="wheel-assembly '+(spinning?'is-spinning':'')+'"><div class="wheel-pointer" aria-hidden="true"></div><canvas id="wheel-canvas" width="600" height="600" role="img" aria-label="'+esc('Reward wheel with '+entries.length+' entries')+'"></canvas><div class="wheel-hub" aria-hidden="true"><span>∞</span><small>INFINITY</small></div></div>'+
       (!entries.length?'<div class="wheel-empty-copy"><strong>'+ (c?'No rewards loaded':'Select a character') +'</strong><span>'+ (c?'Add rewards to their lists or change the filter.':'The wheel uses their personal reward lists.') +'</span></div>':'')+'</div>'+
       '<div class="wheel-console"><div class="wheel-meta"><span><span class="status-dot"></span>'+wheelStatus+'</span><span>'+fmt(entries.length)+(entries.length===1?' entry':' entries')+(entries.length?' · 1 / '+fmt(entries.length)+' chance each':'')+'</span></div>'+
-      '<button class="button primary spin-button" data-action="spin"'+disabled(spinning||!entries.length||!c||c.tickets<1)+'><span>'+(spinning?'SPINNING…':'SPIN THE WHEEL')+'</span><small>'+(spinning?'Resolving reward':'Costs 1 ticket')+'</small></button>'+
+      '<button class="button primary spin-button" data-action="spin"'+disabled(spinning||!entries.length||!c||c.tickets<1||!canSpin())+'><span>'+(spinning?'SPINNING…':'MAKE A WISH')+'</span><small>'+(spinning?'Resolving reward':'Costs 1 ticket')+'</small></button>'+
       '<div class="preview-row">'+button('Free preview spin','preview','secondary','',spinning||!entries.length||!c)+'</div>'+
       (!spinning&&!c?'<p class="spin-hint">Select a character to award a paid roll.</p>':!spinning&&c&&c.tickets<1?'<p class="spin-hint">This character needs a ticket.</p>':'')+'</div></section>'+
       '<aside class="wheel-right"><section class="panel controls recipient-panel"><div class="panel-head"><h2>Character</h2></div>'+
@@ -1035,8 +974,8 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
       '<div class="recipient-tickets"><div><span class="small muted">Available tickets</span><strong>'+fmt(c.tickets)+'</strong></div><div class="ticket-icon" aria-hidden="true">T</div></div>'+
       '<div class="recipient-meter"><div><span>Shards</span><strong>'+fmt(c.shards)+' / '+fmt(c.threshold)+'</strong></div>'+progress(c.shards,c.threshold,'Ticket shards')+'</div>'+
       '<div class="recipient-meter"><div><span>Equipped slots</span><strong>'+fmt(C.equippedCount(c))+' / '+fmt(C.slotCapacity(c))+'</strong></div>'+progress(C.equippedCount(c),C.slotCapacity(c),'Equipment slots')+'</div>'+
-      '<a class="button secondary full compact" href="#characters" data-action="view-character" data-id="'+esc(c.id)+'">Open character sheet ↗</a>':'<div class="hint">Create or choose a character to spend tickets and save rewards.</div><a class="button secondary full compact" href="#characters">Manage characters ↗</a>')+'</section>'+
-      '<section class="panel result-card" aria-live="polite"><div class="panel-head"><h2>Latest result</h2></div>'+resultMarkup(settings.last)+'</section></aside></div>'+
+      '<a class="button secondary full compact" href="#characters" data-action="view-character" data-id="'+esc(c.id)+'">Open character sheet ↗</a>':'<div class="hint">Choose an existing character to spend tickets and collect rewards.</div><a class="button secondary full compact" href="#characters">Manage characters ↗</a>')+'</section>'+
+      '<section class="panel result-card" aria-live="polite"><div class="panel-head"><h2>Latest result</h2></div>'+resultMarkup(previewResults.get(c?.id)??settings.last)+'</section></aside></div>'+
       '<div class="below-wheel"><details class="panel wheel-order"><summary class="fold-head"><span>Wheel entries</span><span class="muted small">'+entries.length+' entries</span></summary>'+
       (entries.length?'<div class="wheel-list">'+entries.map((e,i)=>'<div class="wheel-list-row"><span class="swatch" style="--swatch:'+PALETTE[i%PALETTE.length]+'"></span><span class="entry-index">'+String(i+1).padStart(2,'0')+'</span><div class="min-0"><strong>'+esc(e.name)+'</strong><span>'+esc(e.source)+'</span></div>'+rarityTag(e.rarity)+'<span class="list-type">'+esc(e.poolName)+'</span></div>').join('')+'</div>':empty('The wheel is empty','Add abilities or other rewards to a list to start spinning.','<a class="button secondary" href="#library">Open reward lists</a>'))+'</details>'+
       '<details class="panel"><summary class="fold-head"><span>Character roll history</span><span class="muted small">History</span></summary>'+recentRolls(12)+'</details></div></div>';
@@ -1062,7 +1001,7 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
   window.visualViewport?.addEventListener('resize',()=>{if(activeRoute==='wheel')fitWheel();});
   function recentRolls(limit) {
     const c=currentCharacter();
-    const rolls=(c?.rewards??[]).map((r,i)=>({...r,char:c.name,roll:i+1})).reverse();
+    const rolls=(c?.rewards??[]).filter(r=>r.granted!==true).map((r,i)=>({...r,char:c.name,roll:i+1})).reverse();
     if (!rolls.length) return '<p class="panel-empty">No paid rolls have been recorded.</p>';
     return '<div class="recent-rolls">'+rolls.slice(0,limit).map(r=>'<div class="recent-row"><div class="min-0"><strong>'+esc(r.name)+'</strong><span>'+esc(r.char)+' · '+esc(r.source)+'</span></div><span class="roll-tag">#'+r.roll+'</span></div>').join('')+'</div>';
   }
@@ -1078,21 +1017,21 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
     ctx.clearRect(0,0,600,600);
     ctx.save(); ctx.translate(300,300);
     const radius=276;
-    ctx.beginPath(); ctx.arc(0,0,299,0,TAU); ctx.fillStyle='#15161a'; ctx.fill();
-    ctx.beginPath(); ctx.arc(0,0,295,0,TAU); ctx.strokeStyle='#85878d'; ctx.lineWidth=1.5; ctx.stroke();
-    ctx.beginPath(); ctx.arc(0,0,283,0,TAU); ctx.strokeStyle='#4b4d54'; ctx.lineWidth=2; ctx.stroke();
+    ctx.beginPath(); ctx.arc(0,0,299,0,TAU); ctx.fillStyle='#18112e'; ctx.fill();
+    ctx.beginPath(); ctx.arc(0,0,295,0,TAU); ctx.strokeStyle='#f6d990'; ctx.lineWidth=1.5; ctx.stroke();
+    ctx.beginPath(); ctx.arc(0,0,283,0,TAU); ctx.strokeStyle='#725b96'; ctx.lineWidth=2; ctx.stroke();
     for(let i=0;i<60;i++){
       const a=i*TAU/60+rotation;
       const length=i%5===0?10:4;
       ctx.beginPath();ctx.moveTo(Math.cos(a)*(291-length),Math.sin(a)*(291-length));
       ctx.lineTo(Math.cos(a)*291,Math.sin(a)*291);ctx.lineWidth=i%5===0?2:1;
-      ctx.strokeStyle=i%5===0?'#aaaab1':'#5e6069';ctx.stroke();
+      ctx.strokeStyle=i%5===0?'#ffe9a7':'#9b80c8';ctx.stroke();
     }
     if (!entries.length) {
       for (let i=0;i<12;i++) {
         const a=-Math.PI/2+i*TAU/12+rotation;
         ctx.beginPath();ctx.moveTo(0,0);ctx.arc(0,0,radius,a,a+TAU/12);ctx.closePath();
-        ctx.fillStyle=i%2?'#292a30':'#34353c';ctx.fill();ctx.strokeStyle='#16171b';ctx.lineWidth=2;ctx.stroke();
+        ctx.fillStyle=spinning?'hsl('+((i*30+rotation*45)%360)+' 75% 65%)':PALETTE[i%PALETTE.length]+'49';ctx.fill();ctx.strokeStyle='#21163c';ctx.lineWidth=2;ctx.stroke();
       }
       
       ctx.restore(); return;
@@ -1102,14 +1041,13 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
       const start=-Math.PI/2+i*arc+rotation;
       const end=start+arc;
       ctx.beginPath();ctx.moveTo(0,0);ctx.arc(0,0,radius,start,end);ctx.closePath();
-      const color=PALETTE[i%PALETTE.length];ctx.fillStyle=color;ctx.fill();
-      ctx.strokeStyle='#141518';ctx.lineWidth=entries.length>80?0.65:2;ctx.stroke();
+      const color=spinning?'hsl('+((i*360/entries.length+rotation*38)%360)+' 86% 72%)':PALETTE[i%PALETTE.length];ctx.fillStyle=color;ctx.fill();
+      ctx.strokeStyle='#261734';ctx.lineWidth=entries.length>80?0.65:2;ctx.stroke();
       ctx.save();ctx.rotate(start+arc/2);
       const middle=(start+arc/2)%TAU;
       const left=Math.cos(middle)<0;
       if(left)ctx.rotate(Math.PI);
-      const bright = i%PALETTE.length===2||i%PALETTE.length===5;
-      ctx.fillStyle=bright?'#151619':'#fff';ctx.textBaseline='middle';ctx.textAlign=left?'left':'right';
+      ctx.fillStyle='#221332';ctx.textBaseline='middle';ctx.textAlign=left?'left':'right';
       const size=Math.max(9,Math.min(23, 390/entries.length));
       ctx.font='700 '+size+'px system-ui, sans-serif';
       if (entries.length<=60) {
@@ -1124,35 +1062,46 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
       }
       ctx.restore();
     });
-    ctx.beginPath();ctx.arc(0,0,radius,0,TAU);ctx.strokeStyle='#0d0e10';ctx.lineWidth=3;ctx.stroke();
+    ctx.beginPath();ctx.arc(0,0,radius,0,TAU);ctx.strokeStyle='#261734';ctx.lineWidth=3;ctx.stroke();
     ctx.restore();
   }
   function finishSpin(result) {
     spinning=false;frame=0;render();
+    if(!result.preview&&activeRoute==='wheel'){const card=document.querySelector('.result-card');card?.classList.add('celebrated');}
     toast(result.preview?'Preview: '+result.name:result.name+' awarded to '+result.characterName+(result.slotUnlocked?' · New slot unlocked!':''));
   }
-  function runSpin(preview) {
-    if (spinning) return;
-    const entries = C.wheelEntries(state);
-    const outcome = C.spin(state,{characterId:state.wheel.character,preview});
-    save();
-    const duration = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : state.wheel.duration*1000;
-    const slice=TAU/entries.length;
-    const exact = -(outcome.index+0.5)*slice;
-    const start = rotation;
-    const delta = ((exact-start)%TAU+TAU)%TAU + TAU*Math.max(1,Math.ceil(duration/900));
-    const target = start+delta;
-    if (!duration) { rotation=exact;finishSpin(outcome.result);return; }
-    spinning=true;render();
-    const begin=performance.now();
-    const animate = now => {
-      const t=Math.min(1,(now-begin)/duration);
-      rotation=start+(target-start)*(1-Math.pow(1-t,4));
-      drawWheel(entries);
-      if(t<1) frame=requestAnimationFrame(animate);
-      else { rotation=exact;finishSpin(outcome.result); }
-    };
-    frame=requestAnimationFrame(animate);
+  async function runSpin(preview) {
+    if(spinning)return;
+    const characterId=state.wheel.character;
+    let entries=C.wheelEntries(state),outcome;
+    try{
+      if(!entries.length)throw Error('Choose a character with rewards on their wheel.');
+      if(preview){
+        outcome=C.spin(C.validateState(JSON.parse(JSON.stringify(state))),{characterId,preview:true});
+        previewResults.set(characterId,outcome.result);
+      }else{
+        if(!canSpin())throw Error('Wait for a live cloud connection before spending a ticket.');
+        if(!currentCharacter()?.tickets)throw Error('This character has no tickets.');
+        spinning=true;render();
+        outcome=await cloudUI.roll(characterId);
+        entries=outcome.entries||entries;
+        previewResults.delete(characterId);
+      }
+      const duration=window.matchMedia('(prefers-reduced-motion: reduce)').matches?0:state.wheel.duration*1000;
+      const slice=TAU/entries.length,exact=-(outcome.index+0.5)*slice;
+      const start=rotation,delta=((exact-start)%TAU+TAU)%TAU+TAU*Math.max(1,Math.ceil(duration/900)),target=start+delta;
+      if(activeRoute!=='wheel'||!duration){rotation=exact;finishSpin(outcome.result);return;}
+      spinning=true;render();
+      const begin=performance.now();
+      const animate=now=>{
+        const t=Math.min(1,(now-begin)/duration);
+        rotation=start+(target-start)*(1-Math.pow(1-t,4));
+        drawWheel(entries);
+        if(t<1)frame=requestAnimationFrame(animate);
+        else{rotation=exact;finishSpin(outcome.result);}
+      };
+      frame=requestAnimationFrame(animate);
+    }catch(error){stopAnimation();render();toast(error.message||'The spin could not be confirmed.',true);}
   }
   function stopAnimation() {
     if (frame) cancelAnimationFrame(frame);
@@ -1166,11 +1115,11 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
   function renderLibrary() {
     const c=currentCharacter();
     const total=C.entriesFor(state).length;
-    const scope='<div class="panel character-scope"><div class="scope-identity">'+(c?avatar(c)+'<div class="min-0"><strong>'+esc(c.name)+'</strong><span>Owner: '+esc(c.owner)+'</span></div>':'<div><strong>Choose a character</strong><span>Reward lists belong to individual characters.</span></div>')+'</div><label class="field scope-field"><span>Editing reward lists for</span><select id="library-character-select">'+characterOptions(state.wheel.character)+'</select></label>'+(c?'<p class="scope-note">Only '+esc(c.name)+' can roll rewards from these lists.</p>':'')+'</div>';
+    const scope='<div class="panel character-scope"><div class="scope-identity">'+(c?avatar(c)+'<div class="min-0"><strong>'+esc(c.name)+'</strong><span>Owner: '+esc(c.owner)+'</span></div>':'<div><strong>Choose a character</strong><span>Reward lists belong to individual characters.</span></div>')+'</div><label class="field scope-field"><span>Reward lists for</span><select id="library-character-select">'+characterOptions(state.wheel.character)+'</select></label>'+(c?'<p class="scope-note">Only '+esc(c.name)+' can roll rewards from these lists.</p>':'')+'</div>';
     page.innerHTML=heading('Reward lists','Each character has a separate set of wheel entries.',c?button('+ New list','add-pool','primary','data-character="'+esc(c.id)+'"'):button('+ Add character','add-character','primary'))+scope+
       (c?'<div class="library-tools panel"><div class="search-wrap"><span aria-hidden="true">⌕</span><input id="reward-search" type="search" placeholder="Search reward, origin or notes…" aria-label="Search rewards" value="'+esc(search)+'"></div><label class="filter-label"><span>Rarity</span><select id="library-rarity">'+rarityOptions(libraryRarity,true)+'</select></label><span class="library-count">'+fmt(c.pools.length)+' lists · '+fmt(total)+' entries</span>'+button('Open personal wheel ↗','send-all','secondary','data-character="'+esc(c.id)+'"',!total)+'</div>'+
       (c.pools.length?'<div class="pool-grid">'+c.pools.map(p=>poolMarkup(p,c.id)).join('')+'</div>':empty('Create a reward list','Use lists to organize this character’s rewards.',button('+ New list','add-pool','primary','data-character="'+esc(c.id)+'"'))):
-      '<section class="panel no-character">'+empty(state.characters.length?'Choose a character':'Create your first character',pendingRewards()?'Your previous shared reward entries will be assigned to your first character.':'Create a character to automatically get their own Abilities, Traits and Items lists.',state.characters.length?'':button('+ Add character','add-character','primary'))+'</section>');
+      '<section class="panel no-character">'+empty(state.characters.length?'Choose a character':'Waiting for the GM',pendingRewards()?'Your previous shared reward entries will be assigned to your first character.':'Create a character to automatically get their own Abilities, Traits and Items lists.',state.characters.length?'':button('+ Add character','add-character','primary'))+'</section>');
   }
   function poolMarkup(p,characterId) {
     const q=search.trim().toLowerCase();
@@ -1178,7 +1127,7 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
     const ref='data-pool="'+esc(p.id)+'" data-character="'+esc(characterId)+'"';
     return '<section class="panel pool-card"><div class="pool-top"><div><h2>'+esc(p.name)+'</h2><span class="muted small">'+fmt(p.entries.length)+' '+(p.entries.length===1?'entry':'entries')+'</span></div><div class="inline-actions">'+button('Rename','rename-pool','subtle compact',ref)+button('Delete','delete-pool','danger-text compact',ref)+'</div></div>'+
       '<div class="pool-actions">'+button('+ Add reward','add-entry','primary compact',ref)+button('Bulk add','bulk-entry','secondary compact',ref)+button('Open wheel ↗','send-pool','secondary compact',ref,!p.entries.length)+button('↻ Shuffle wheel','shuffle-pool','secondary compact',ref,!p.entries.length)+'</div>'+
-      (entries.length?'<div class="entry-table"><div class="entry-table-head"><span>Reward / origin</span><span>Rarity &amp; actions</span></div>'+entries.map(e=>'<div class="entry-row '+rarityClass(e.rarity)+'"><div class="min-0"><strong>'+esc(e.name)+'</strong><div class="entry-origin">'+esc(e.source)+'</div>'+(e.notes?'<details><summary>Notes</summary><p>'+esc(e.notes)+'</p></details>':'')+'</div><div class="entry-tail">'+rarityTag(e.rarity)+'<div class="inline-actions">'+button('Edit','edit-entry','subtle compact',ref+' data-id="'+esc(e.id)+'"')+button('×','delete-entry','danger-text icon-button',ref+' data-id="'+esc(e.id)+'" aria-label="Delete '+esc(e.name)+'"')+'</div></div></div>').join('')+'</div>':
+      (entries.length?'<div class="entry-table"><div class="entry-table-head"><span>Reward / origin</span><span>Rarity &amp; actions</span></div>'+entries.map(e=>'<div class="entry-row '+rarityClass(e.rarity)+'"><div class="min-0"><strong>'+esc(e.name)+'</strong><div class="entry-origin">'+esc(e.source)+'</div>'+(e.notes?'<details><summary>Notes</summary><p>'+esc(e.notes)+'</p></details>':'')+'</div><div class="entry-tail">'+rarityTag(e.rarity)+'<div class="inline-actions">'+button('Grant','grant-entry','primary compact',ref+' data-id="'+esc(e.id)+'"')+button('Edit','edit-entry','subtle compact',ref+' data-id="'+esc(e.id)+'"')+button('×','delete-entry','danger-text icon-button',ref+' data-id="'+esc(e.id)+'" aria-label="Delete '+esc(e.name)+'"')+'</div></div></div>').join('')+'</div>':
         '<div class="pool-empty"><strong>'+((q||libraryRarity!==C.ALL)&&p.entries.length?'No matching rewards':'No rewards yet')+'</strong><p>'+((q||libraryRarity!==C.ALL)&&p.entries.length?'Change the search or rarity filter.':'Add a reward and its origin to populate the wheel.')+'</p></div>')+'</section>';
   }
   function rosterMarkup(c) {
@@ -1190,9 +1139,9 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
     const c=detailCharacter();
     const totalTickets=state.characters.reduce((sum,c)=>sum+c.tickets,0);
     const totalRolls=state.characters.reduce((sum,c)=>sum+C.rollCount(c),0);
-    page.innerHTML=heading('Characters','Manage profiles, resources and collected rewards.',button('+ Add character','add-character','primary'))+
+    page.innerHTML=heading('Characters','Choose a character and view their collected rewards.',button('+ Add character','add-character','primary'))+
       '<div class="character-layout"><aside class="panel roster"><div class="panel-head"><div><h2>Roster</h2><p>'+fmt(state.characters.length)+' '+(state.characters.length===1?'character':'characters')+'</p></div></div><div class="roster-controls"><div class="search-wrap"><span aria-hidden="true">⌕</span><input id="roster-search" type="search" placeholder="Find character…" aria-label="Search characters" value="'+esc(rosterSearch)+'"></div></div><div class="roster-list">'+rosterMarkup(c)+'</div><div class="roster-summary"><div><span>Total tickets</span><strong>'+fmt(totalTickets)+'</strong></div><div><span>Paid rolls</span><strong>'+fmt(totalRolls)+'</strong></div></div><div class="roster-actions">'+button('Import','import','secondary compact')+button('Export','export','secondary compact')+'</div></aside>'+
-      '<div class="character-sheet">'+(c?characterMarkup(c):'<section class="panel no-character">'+empty('Create your first character','Every character starts with one ability slot. Add a profile and grant tickets or shards.',button('+ Add character','add-character','primary'))+'</section>')+'</div></div>';
+      '<div class="character-sheet">'+(c?characterMarkup(c):'<section class="panel no-character">'+empty('Waiting for the GM','The GM will create characters, personal reward lists and ticket balances.',button('+ Add character','add-character','primary'))+'</section>')+'</div></div>';
   }
   function progress(value,max,label) {
     return '<div class="progress" role="progressbar" aria-label="'+esc(label)+'" aria-valuenow="'+value+'" aria-valuemax="'+max+'" aria-valuemin="0"><span style="width:'+Math.min(100,value/max*100)+'%"></span></div>';
@@ -1200,9 +1149,10 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
   function groupCollection(c) {
     const groups = new Map();
     c.pools.forEach(p=>{ if(!groups.has(p.name))groups.set(p.name,[]); });
-    c.rewards.forEach((r,i)=>{
+    let paid=0;
+    c.rewards.forEach(r=>{
       if(!groups.has(r.poolName))groups.set(r.poolName,[]);
-      groups.get(r.poolName).push({...r,roll:i+1});
+      groups.get(r.poolName).push({...r,roll:r.granted?null:++paid});
     });
     const used=C.equippedCount(c), capacity=C.slotCapacity(c);
     const id='data-id="'+esc(c.id)+'"';
@@ -1211,7 +1161,7 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
       const open=foldedGroups.get(key)??true;
       return '<details class="panel reward-group" data-fold-key="'+esc(key)+'"'+(open?' open':'')+'><summary class="fold-head"><span>'+esc(name)+'</span><span class="group-count">'+fmt(rewards.length)+'</span></summary>'+
         (rewards.length?'<div class="reward-grid">'+[...rewards].reverse().map(r=>'<article class="reward-card '+rarityClass(r.rarity)+'"><div class="reward-card-top"><div class="min-0"><h3>'+esc(r.name)+'</h3><span class="entry-origin">'+esc(r.source)+'</span></div>'+rarityTag(r.rarity)+'</div>'+(r.notes?'<details class="reward-notes"><summary>Details</summary><p>'+esc(r.notes)+'</p></details>':'')+
-          '<div class="reward-card-foot"><div><span class="reward-date">Roll '+r.roll+' · '+esc(date(r.at))+'</span>'+(r.equipped?'<span class="equipped-tag">Equipped</span>':'')+'</div>'+button(r.equipped?'Unequip':'Equip','toggle-equip',r.equipped?'secondary compact':'primary compact',id+' data-reward="'+esc(r.id)+'"',!r.equipped&&used>=capacity)+'</div></article>').join('')+'</div>':'<p class="group-empty">No '+esc(name.toLowerCase())+' acquired.</p>')+'</details>';
+          '<div class="reward-card-foot"><div><span class="reward-date">'+(r.granted?'GM grant':'Roll '+r.roll)+' · '+esc(date(r.at))+'</span>'+(r.equipped?'<span class="equipped-tag">Equipped</span>':'')+'</div>'+button(r.equipped?'Unequip':'Equip','toggle-equip',r.equipped?'secondary compact':'primary compact',id+' data-reward="'+esc(r.id)+'"',!r.equipped&&used>=capacity)+'</div></article>').join('')+'</div>':'<p class="group-empty">No '+esc(name.toLowerCase())+' acquired.</p>')+'</details>';
     }).join('');
   }
   function characterMarkup(c) {
@@ -1220,22 +1170,22 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
     const next=capacity*5, remaining=next-rolls;
     const equipped=c.rewards.filter(r=>r.equipped);
     const slotSteps=Array.from({length:5},(_,i)=>'<span class="'+(i<rolls%5?'filled':'')+'"></span>').join('');
-    return '<section class="panel identity"><div class="profile-top"><div><h2>'+esc(c.name)+'</h2><p>Owned by '+esc(c.owner)+'</p></div><div class="inline-actions">'+button('Copy summary','copy-summary','secondary compact',id)+button('Edit profile','edit-character','secondary compact',id)+button('Delete','delete-character','danger-text compact',id)+'</div></div>'+
+    return '<section class="panel identity"><div class="profile-top"><div><h2>'+esc(c.name)+'</h2><p>Owned by '+esc(c.owner)+'</p></div><div class="inline-actions">'+button('Copy summary','copy-summary','secondary compact',id)+button('+ Grant reward','grant-reward','primary compact',id)+button('Edit profile','edit-character','secondary compact',id)+button('Delete','delete-character','danger-text compact',id)+'</div></div>'+
       '<div class="profile-body"><div class="portrait-column"><div class="profile-portrait">'+(c.portrait?'<img src="'+esc(c.portrait)+'" alt="Portrait of '+esc(c.name)+'">':'<div class="portrait-placeholder"><span>'+esc(Array.from(c.name)[0].toUpperCase())+'</span><small>No portrait</small></div>')+'</div><div class="inline-actions portrait-actions">'+button(c.portrait?'Change image':'Upload image','upload-portrait','secondary compact',id)+(c.portrait?button('Remove','remove-portrait','subtle compact',id):'')+'</div></div>'+
       '<div class="profile-info"><div class="profile-notes"><h3>Profile notes</h3>'+(c.notes?'<p>'+esc(c.notes)+'</p>':'<p class="muted">No notes yet. Edit the profile to add character information.</p>')+'</div>'+
-      '<div class="identity-stats"><div><span>Collected rewards</span><strong>'+fmt(rolls)+'</strong></div><div><span>Paid rolls</span><strong>'+fmt(rolls)+'</strong></div><div><span>Equipped slots</span><strong>'+fmt(used)+' <small>/ '+fmt(capacity)+'</small></strong></div></div>'+'<div class="inline-actions">'+button('Select for wheel ↗','character-to-wheel','primary',id)+button('Edit personal reward lists ↗','character-to-library','secondary',id)+'</div></div></div></section>'+
-      '<section class="panel personal-lists"><div class="panel-head"><div><h2>Personal wheel lists</h2><p>Potential rewards for this character only.</p></div>'+button('Manage lists','character-to-library','secondary compact',id)+'</div><div class="personal-list-grid">'+c.pools.map(p=>'<div><span>'+esc(p.name)+'</span><strong>'+fmt(p.entries.length)+' <small>entries</small></strong></div>').join('')+(c.pools.length?'':'<p class="muted small">No reward lists yet.</p>')+'</div></section>'+
+      '<div class="identity-stats"><div><span>Collected rewards</span><strong>'+fmt(c.rewards.length)+'</strong></div><div><span>Paid rolls</span><strong>'+fmt(rolls)+'</strong></div><div><span>Equipped slots</span><strong>'+fmt(used)+' <small>/ '+fmt(capacity)+'</small></strong></div></div>'+'<div class="inline-actions">'+button('Select for wheel ↗','character-to-wheel','primary',id)+button('View personal reward lists ↗','character-to-library','secondary',id)+'</div></div></div></section>'+
+      '<section class="panel personal-lists"><div class="panel-head"><div><h2>Personal wheel lists</h2><p>Potential rewards for this character only.</p></div>'+button('View lists','character-to-library','secondary compact',id)+'</div><div class="personal-list-grid">'+c.pools.map(p=>'<div><span>'+esc(p.name)+'</span><strong>'+fmt(p.entries.length)+' <small>entries</small></strong></div>').join('')+(c.pools.length?'':'<p class="muted small">No reward lists yet.</p>')+'</div></section>'+
       '<div class="resource-grid"><section class="panel resource-card"><div class="panel-head"><h2>Ticket shards</h2>'+button('Adjust goal','threshold','subtle compact',id)+'</div><div class="resource-value"><strong>'+fmt(c.shards)+'</strong><span>/ '+fmt(c.threshold)+'</span></div>'+progress(c.shards,c.threshold,'Ticket shard progress')+'<p class="help">'+fmt(c.threshold-c.shards)+' more '+(c.threshold-c.shards===1?'shard':'shards')+' until the next ticket.</p><div class="counter-actions">'+button('−1','change-shards','secondary',id+' data-delta="-1"',c.shards===0)+button('+1','change-shards','primary',id+' data-delta="1"')+button('Custom','custom-shards','secondary',id)+'</div></section>'+
       '<section class="panel resource-card"><div class="panel-head"><h2>Tickets</h2><span class="muted small">1 ticket = 1 spin</span></div><div class="resource-value"><strong>'+fmt(c.tickets)+'</strong><span>available</span></div><p class="help">Shards automatically convert into tickets at the selected goal.</p><div class="counter-actions">'+button('−1','change-tickets','secondary',id+' data-delta="-1"',c.tickets===0)+button('+1','change-tickets','primary',id+' data-delta="1"')+button('Custom','custom-tickets','secondary',id)+'</div></section>'+
       '<section class="panel resource-card slot-resource"><div class="panel-head"><h2>Ability slots</h2><span class="muted small">'+fmt(rolls)+' rolls</span></div><div class="resource-value"><strong class="capacity">'+fmt(used)+' / '+fmt(capacity)+'</strong><span>equipped</span></div><div class="slot-steps" role="progressbar" aria-label="Next ability slot" aria-valuemin="0" aria-valuemax="5" aria-valuenow="'+rolls%5+'">'+slotSteps+'</div><p class="help">'+fmt(rolls%5)+' / 5 toward next slot · unlock at '+fmt(next)+' total rolls.</p><div class="slot-next">'+fmt(remaining)+' more '+(remaining===1?'roll':'rolls')+' for slot '+fmt(capacity+1)+'</div></section></div>'+
-      '<section class="panel progression"><div class="panel-head"><div><h2>Active loadout</h2><p>Each paid roll remains in the collection; slots only limit equipped rewards.</p></div><span class="pill">'+fmt(capacity-used)+' free</span></div><div class="equipped-list">'+equipped.map(r=>'<div class="equipped-row '+rarityClass(r.rarity)+'"><span class="slot-indicator">✓</span><div class="min-0"><strong>'+esc(r.name)+'</strong><span>'+esc(r.source)+'</span></div>'+rarityTag(r.rarity)+button('Unequip','toggle-equip','secondary compact',id+' data-reward="'+esc(r.id)+'"')+'</div>').join('')+(capacity>used?'<div class="empty-slot"><span aria-hidden="true">+</span>'+fmt(capacity-used)+' free '+(capacity-used===1?'slot':'slots')+'</div>':'')+'</div></section>'+
-      '<div class="collection-heading"><h2>Reward collection</h2><span class="muted">'+fmt(rolls)+' collected</span></div><div class="collection-groups">'+groupCollection(c)+(!c.pools.length&&!rolls?'<section class="panel">'+empty('The collection is empty','Create a reward list and spend a ticket to acquire rewards.')+'</section>':'')+'</div>';
+      '<section class="panel progression"><div class="panel-head"><div><h2>Active loadout</h2><p>Granted and rolled rewards stay in your collection. Slots limit what can be equipped.</p></div><span class="pill">'+fmt(capacity-used)+' free</span></div><div class="equipped-list">'+equipped.map(r=>'<div class="equipped-row '+rarityClass(r.rarity)+'"><span class="slot-indicator">✓</span><div class="min-0"><strong>'+esc(r.name)+'</strong><span>'+esc(r.source)+'</span></div>'+rarityTag(r.rarity)+button('Unequip','toggle-equip','secondary compact',id+' data-reward="'+esc(r.id)+'"')+'</div>').join('')+(capacity>used?'<div class="empty-slot"><span aria-hidden="true">+</span>'+fmt(capacity-used)+' free '+(capacity-used===1?'slot':'slots')+'</div>':'')+'</div></section>'+
+      '<div class="collection-heading"><h2>Reward collection</h2><span class="muted">'+fmt(c.rewards.length)+' collected</span></div><div class="collection-groups">'+groupCollection(c)+(!c.pools.length&&!rolls?'<section class="panel">'+empty('The collection is empty','Create a reward list and spend a ticket to acquire rewards.')+'</section>':'')+'</div>';
   }
   function render() {
     resizeObserver?.disconnect();resizeObserver=null;
     document.querySelectorAll('[data-route]').forEach(a=>{const active=a.dataset.route===activeRoute;a.classList.toggle('active',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
     document.querySelector('#breadcrumb').textContent=routes[activeRoute];
-    document.title=routes[activeRoute]+' — Redline';
+    document.title=routes[activeRoute]+' — Infinity Wheel';
     if(activeRoute==='library')renderLibrary();
     else if(activeRoute==='characters')renderCharacters();
     else renderWheel();
@@ -1290,6 +1240,18 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
       commit(c?'Character updated.':'Character created with their own Abilities, Traits and Items lists.');
     });
   }
+  function grantDialog(id,entry=null,poolName='Abilities'){
+    requireEdit();
+    const c=C.getCharacter(state,id);
+    const categories=[...new Set(['Abilities','Traits','Items',...c.pools.map(p=>p.name),poolName])];
+    modal('Grant reward to '+esc(c.name),
+      '<p class="dialog-copy">Add directly to this character’s collection. No ticket is spent and paid roll progress is unchanged.</p>'+
+      '<label class="field"><span>Category</span><select name="poolName">'+categories.map(name=>'<option value="'+esc(name)+'"'+selected(name,poolName)+'>'+esc(name)+'</option>').join('')+'</select></label>'+
+      field('Reward name','name',entry?.name??'')+field('Origin / source','source',entry?.source??'GM grant',{max:160})+
+      '<label class="field"><span>Rarity</span><select name="rarity">'+rarityOptions(entry?.rarity??'Unrated')+'</select></label>'+
+      '<label class="field"><span>Details (optional)</span><textarea name="notes" maxlength="1000" rows="4">'+esc(entry?.notes??'')+'</textarea></label>',
+      'Grant reward',f=>{const reward=C.grantReward(state,id,{poolName:f.get('poolName'),name:f.get('name'),source:f.get('source'),rarity:f.get('rarity'),notes:f.get('notes')??''});commit(reward.name+' granted to '+c.name+'.');});
+  }
   function setGoal(c) {
     modal('Shard threshold', '<p class="dialog-copy">Change how many shards '+esc(c.name)+' needs to earn one ticket. Lowering the goal may immediately convert existing shards; tickets already earned are kept.</p>'+field('Shards per ticket','threshold',c.threshold,{type:'number',min:1}),'Save goal',f=>{
       const earned=C.setThreshold(c,n(f,'threshold'));commit('Goal updated.'+(earned?' '+earned+' new ticket(s) earned.':''));
@@ -1312,7 +1274,7 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
   function exportBackup() {
     const blob=new Blob([JSON.stringify(state,null,2)],{type:'application/json'});
     const url=URL.createObjectURL(blob), a=document.createElement('a');
-    a.href=url;a.download='redline-v3-backup-'+new Date().toISOString().slice(0,10)+'.json';
+    a.href=url;a.download='infinity-wheel-backup-'+new Date().toISOString().slice(0,10)+'.json';
     document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
     toast('Backup exported.');
   }
@@ -1391,7 +1353,7 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
     if(target.tagName==='A')e.preventDefault();
     safe(()=>{
       if(spinning && !['view-character','export','data','cloud','close-dialog'].includes(action))return;
-      if(!campaignEditable()&&!allowedReadActions.has(action))throw Error('You have read-only access or synchronization is paused.');
+      if(!campaignEditable()&&!allowedReadActions.has(action))throw Error('Game Master access is required.');
       switch(action) {
         case 'close-dialog':closeDialog();break;
         case 'data':dataDialog();break;
@@ -1408,6 +1370,8 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
         case 'rename-pool':editPool(characterId,pool);break;
         case 'delete-pool':confirmAction('Delete list?', 'Delete '+C.getPool(state,characterId,pool).name+' and its rewards from the wheel? Previously acquired rewards are kept.', 'Delete list',()=>{C.deletePool(state,characterId,pool);commit('List deleted.');});break;
         case 'add-entry':editEntry(characterId,pool);break;
+        case 'grant-reward':grantDialog(id);break;
+        case 'grant-entry':{const p=C.getPool(state,characterId,pool),e=p.entries.find(x=>x.id===id);if(!e)throw Error('Reward not found.');grantDialog(characterId,e,p.name);break;}
         case 'bulk-entry':bulkEntries(characterId,pool);break;
         case 'edit-entry':editEntry(characterId,pool,id);break;
         case 'delete-entry':confirmAction('Delete reward?','Remove this reward from the list? Previously awarded copies will remain on character sheets.','Delete reward',()=>{C.deleteEntry(state,characterId,pool,id);commit('Reward deleted.');});break;
@@ -1428,7 +1392,7 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
         case 'change-tickets':changeResource(C.getCharacter(state,id),'tickets',Number(delta));break;
         case 'custom-shards':customResource(C.getCharacter(state,id),'shards');break;
         case 'custom-tickets':customResource(C.getCharacter(state,id),'tickets');break;
-        case 'toggle-equip':{const equipped=C.toggleEquip(C.getCharacter(state,id),reward);commit(equipped?'Reward equipped.':'Reward unequipped.');break;}
+        case 'toggle-equip':{if(!canSpin())throw Error('Connect to Firebase before changing your loadout.');cloudUI.equip(id,reward).then(result=>toast(result.equipped?'Reward equipped.':'Reward unequipped.')).catch(error=>toast(error.message,true));break;}
       }
     });
   });
@@ -1467,13 +1431,6 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
     else { if(next!==activeRoute)stopAnimation();activeRoute=next; }
     render();window.scrollTo(0,0);
   });
-  window.addEventListener('storage',e=>{
-    if(e.key!==KEY||cloudUI?.isConnected())return;
-    try{
-      stopAnimation();closeDialog();state=e.newValue?C.validateState(JSON.parse(e.newValue)):C.newState();
-      saved=!!e.newValue;render();toast('Campaign synchronized from another tab.');
-    }catch{toast('Could not synchronize campaign data.',true);}
-  });
   document.querySelector('.skip').addEventListener('click',e=>{e.preventDefault();document.querySelector('#workspace').focus();});
   const initial=location.hash.slice(1);
   if(Object.hasOwn(routes,initial))activeRoute=initial;
@@ -1482,11 +1439,13 @@ window.REDLINE_FIREBASE_CONFIG = Object.freeze({
   if(window.RedlineCloudUI){
     cloudUI=window.RedlineCloudUI.mount({
       getState:()=>state,
-      applyState:next=>{stopAnimation();closeDialog();state=next;detailId=state.wheel.character;search='';rosterSearch='';libraryRarity=C.ALL;foldedGroups.clear();render();},
+      applyState:next=>{state=next;if(spinning)return;previewResults.clear();closeDialog();if(!state.characters.some(c=>c.id===detailId))detailId=state.wheel.character;render();},
       status:()=>{storageStatus();syncControls();},
       toast,exportBackup
     });
     syncControls();
   }
 })();
+;
+
 ;
